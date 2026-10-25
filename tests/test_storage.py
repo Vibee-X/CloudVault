@@ -17,6 +17,7 @@ from crypto_service import ChecksumMismatchError, InvalidPasswordOrDataError
 from storage_service import (
     FileNotFoundStorageError,
     InvalidIdentifierError,
+    StorageError,
     StorageService,
 )
 
@@ -199,3 +200,137 @@ def test_list_and_delete_files(temp_storage: StorageService):
     # Re-reading raises FileNotFoundStorageError
     with pytest.raises(FileNotFoundStorageError):
         temp_storage.get_manifest(file_id)
+
+
+def test_swapped_chunks_rejected_by_aad(temp_storage: StorageService):
+    """
+    CRITICAL SECURITY TEST:
+    If an attacker swaps chunk 0 and chunk 1 on disk, AES-GCM Associated Data (AAD)
+    must immediately reject the swapped chunks with InvalidPasswordOrDataError.
+    """
+    # 150 KiB file with 64 KiB chunks creates 3 chunks
+    original_data = os.urandom(150 * 1024)
+    password = "SecretPassword123!"
+
+    manifest = temp_storage.store_file(
+        file_stream=io.BytesIO(original_data),
+        original_filename="swap_test.bin",
+        password=password,
+    )
+    assert manifest["chunk_count"] == 3
+
+    chunk_0_path = temp_storage.chunks_dir / manifest["chunks"][0]["filename"]
+    chunk_1_path = temp_storage.chunks_dir / manifest["chunks"][1]["filename"]
+
+    # Swap contents of chunk 0 and chunk 1 on disk
+    c0_bytes = chunk_0_path.read_bytes()
+    c1_bytes = chunk_1_path.read_bytes()
+    chunk_0_path.write_bytes(c1_bytes)
+    chunk_1_path.write_bytes(c0_bytes)
+
+    # Reconstruct must fail AES-GCM AAD authentication
+    with pytest.raises(InvalidPasswordOrDataError):
+        temp_storage.reconstruct_file(manifest["file_id"], password)
+
+
+def test_chunk_substitution_from_another_file_rejected_by_aad(temp_storage: StorageService):
+    """
+    CRITICAL SECURITY TEST:
+    If a chunk from file A is substituted into file B (even with identical password and salt),
+    AES-GCM AAD must reject it because the file_id differs.
+    """
+    data_a = os.urandom(150 * 1024)
+    data_b = os.urandom(150 * 1024)
+    password = "SharedPassword"
+
+    manifest_a = temp_storage.store_file(io.BytesIO(data_a), "file_a.bin", password)
+    manifest_b = temp_storage.store_file(io.BytesIO(data_b), "file_b.bin", password)
+
+    # Replace file B's chunk 1 with file A's chunk 1
+    chunk_a_1 = (temp_storage.chunks_dir / manifest_a["chunks"][1]["filename"]).read_bytes()
+    chunk_b_1_path = temp_storage.chunks_dir / manifest_b["chunks"][1]["filename"]
+    chunk_b_1_path.write_bytes(chunk_a_1)
+
+    # Decrypting file B must fail because chunk 1 carries file A's file_id in AAD
+    with pytest.raises(InvalidPasswordOrDataError):
+        temp_storage.reconstruct_file(manifest_b["file_id"], password)
+
+
+def test_manifest_chunk_count_tampering_rejected(temp_storage: StorageService):
+    """
+    Altering the chunk list or chunk_count in the manifest must be rejected.
+    """
+    original_data = os.urandom(150 * 1024)
+    password = "MySafePassword"
+
+    manifest = temp_storage.store_file(io.BytesIO(original_data), "tamper_manifest.bin", password)
+    manifest_path = temp_storage._get_manifest_path(manifest["file_id"])
+
+    # Read manifest, delete chunk 1 from chunks array
+    import json
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+
+    # Drop intermediate chunk
+    m["chunks"] = [m["chunks"][0], m["chunks"][2]]
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(m, f)
+
+    with pytest.raises(StorageError):
+        temp_storage.reconstruct_file(manifest["file_id"], password)
+
+
+def test_legacy_file_format_reconstruction_backward_compatibility(temp_storage: StorageService):
+    """
+    Legacy files created without format_version (prior to AAD introduction)
+    must continue to reconstruct correctly without errors.
+    """
+    from crypto_service import derive_key, encrypt_chunk, generate_salt, calculate_sha256
+    import datetime, json
+
+    file_id = os.urandom(16).hex()
+    password = "LegacyPassword123"
+    salt = generate_salt()
+    derived_key = derive_key(password, salt)
+    plaintext = b"Legacy unauthenticated AAD file content from v0."
+
+    # Encrypt without AAD (legacy v0 format)
+    nonce, enc_chunk = encrypt_chunk(plaintext, derived_key, associated_data=None)
+    chunk_path = temp_storage.chunks_dir / f"{file_id}_0.enc"
+    chunk_path.write_bytes(enc_chunk)
+
+    # Create legacy manifest (no "format_version" field)
+    legacy_manifest = {
+        "file_id": file_id,
+        "original_filename": "legacy.txt",
+        "file_size": len(plaintext),
+        "chunk_size": 64 * 1024,
+        "chunk_count": 1,
+        "salt": salt.hex(),
+        "algorithm": "AES-256-GCM",
+        "kdf": {
+            "name": "Scrypt",
+            "n": 16384,
+            "r": 8,
+            "p": 1,
+            "key_length": 32,
+        },
+        "original_sha256": calculate_sha256(plaintext),
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "chunks": [
+            {
+                "index": 0,
+                "filename": f"{file_id}_0.enc",
+                "nonce": nonce.hex(),
+                "encrypted_size": len(enc_chunk),
+                "encrypted_sha256": calculate_sha256(enc_chunk),
+            }
+        ],
+    }
+    manifest_path = temp_storage._get_manifest_path(file_id)
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(legacy_manifest, f)
+
+    # Reconstruct must succeed
+    reconstructed, _ = temp_storage.reconstruct_file(file_id, password)
+    assert reconstructed == plaintext

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,7 +28,9 @@ from werkzeug.utils import secure_filename
 from crypto_service import (
     ChecksumMismatchError,
     CryptoError,
+    FORMAT_VERSION,
     InvalidPasswordOrDataError,
+    build_chunk_aad,
     calculate_sha256,
     decrypt_chunk,
     derive_key,
@@ -146,6 +149,27 @@ class StorageService:
         salt = generate_salt()
         derived_key = derive_key(password=password, salt=salt)
 
+        # Determine total size and total chunk count ahead of time
+        # to bind total_chunks into canonical AES-GCM Associated Data (AAD)
+        if hasattr(file_stream, "seek") and hasattr(file_stream, "tell"):
+            cur_pos = file_stream.tell()
+            file_stream.seek(0, io.SEEK_END)
+            stream_length = file_stream.tell() - cur_pos
+            file_stream.seek(cur_pos)
+            total_chunks = 1 if stream_length == 0 else (stream_length + self.chunk_size - 1) // self.chunk_size
+        else:
+            # If stream is non-seekable, buffer chunks in memory
+            chunks_buffer = []
+            chunk = file_stream.read(self.chunk_size)
+            if not chunk:
+                chunks_buffer.append(b"")
+            else:
+                while chunk:
+                    chunks_buffer.append(chunk)
+                    chunk = file_stream.read(self.chunk_size)
+            total_chunks = len(chunks_buffer)
+            file_stream = io.BytesIO(b"".join(chunks_buffer))
+
         # 2. Stream chunking and encryption
         sha256_hasher = hashlib.sha256()
         total_size = 0
@@ -159,7 +183,13 @@ class StorageService:
             # Handle empty file (0 bytes):
             # We encrypt a 0-byte chunk so AES-GCM authentication tag is generated,
             # ensuring password verification is enforced during download!
-            nonce, encrypted_chunk = encrypt_chunk(b"", derived_key)
+            aad = build_chunk_aad(
+                file_id=file_id,
+                chunk_index=0,
+                total_chunks=1,
+                version=FORMAT_VERSION,
+            )
+            nonce, encrypted_chunk = encrypt_chunk(b"", derived_key, associated_data=aad)
             chunk_path = self._get_chunk_path(file_id, 0)
             
             with open(chunk_path, "wb") as f:
@@ -182,8 +212,18 @@ class StorageService:
                 total_size += len(current_chunk)
                 sha256_hasher.update(current_chunk)
 
-                # Encrypt chunk
-                nonce, encrypted_chunk = encrypt_chunk(current_chunk, derived_key)
+                # Encrypt chunk with canonical Associated Data (AAD)
+                aad = build_chunk_aad(
+                    file_id=file_id,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    version=FORMAT_VERSION,
+                )
+                nonce, encrypted_chunk = encrypt_chunk(
+                    current_chunk,
+                    derived_key,
+                    associated_data=aad,
+                )
                 chunk_path = self._get_chunk_path(file_id, chunk_index)
 
                 # Write directly to storage/chunks/ (ONLY encrypted data touches disk)
@@ -208,6 +248,7 @@ class StorageService:
         # 3. Create metadata manifest (NEVER stores password or derived key)
         manifest = {
             "file_id": file_id,
+            "format_version": FORMAT_VERSION,
             "original_filename": safe_filename,
             "file_size": total_size,
             "chunk_size": self.chunk_size,
@@ -292,11 +333,24 @@ class StorageService:
         salt_bytes = bytes.fromhex(manifest["salt"])
         derived_key = derive_key(password, salt_bytes)
 
+        format_version = manifest.get("format_version")
+        total_chunks = manifest.get("chunk_count", len(manifest["chunks"]))
+
         reconstructed_chunks = []
         chunks_info = sorted(manifest["chunks"], key=lambda c: c["index"])
 
-        for chunk_info in chunks_info:
+        if len(chunks_info) != total_chunks:
+            raise StorageError(
+                f"Manifest chunk count mismatch: expected {total_chunks}, but manifest contains {len(chunks_info)} chunks."
+            )
+
+        for expected_index, chunk_info in enumerate(chunks_info):
             chunk_index = chunk_info["index"]
+            if chunk_index != expected_index:
+                raise StorageError(
+                    f"Non-contiguous or missing chunk in manifest: expected index {expected_index}, found {chunk_index}."
+                )
+
             chunk_path = self._get_chunk_path(file_id, chunk_index)
 
             if not chunk_path.exists():
@@ -308,10 +362,23 @@ class StorageService:
                 packaged_chunk = f.read()
 
             expected_nonce = bytes.fromhex(chunk_info["nonce"])
+
+            # Compute canonical AAD if format_version is present (v1 format)
+            if format_version:
+                aad = build_chunk_aad(
+                    file_id=file_id,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    version=format_version,
+                )
+            else:
+                aad = None  # Legacy format fallback
+
             decrypted_chunk = decrypt_chunk(
                 packaged_chunk=packaged_chunk,
                 key=derived_key,
                 expected_nonce=expected_nonce,
+                associated_data=aad,
             )
             reconstructed_chunks.append(decrypted_chunk)
 

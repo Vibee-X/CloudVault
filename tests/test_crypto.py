@@ -10,7 +10,9 @@ import pytest
 from crypto_service import (
     ChecksumMismatchError,
     CryptoError,
+    FORMAT_VERSION,
     InvalidPasswordOrDataError,
+    build_chunk_aad,
     calculate_sha256,
     decrypt_chunk,
     derive_key,
@@ -158,3 +160,97 @@ def test_sha256_calculation_and_verification():
     # Verification fails on altered content
     with pytest.raises(ChecksumMismatchError):
         verify_sha256(b"Altered content", digest)
+
+
+def test_build_chunk_aad_canonical_format():
+    """AAD must match the exact canonical format 'version:file_id:chunk_index:total_chunks'."""
+    file_id = "a" * 32
+    aad = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=3)
+    assert aad == f"cloudvault-v1:{file_id}:0:3".encode("utf-8")
+
+
+def test_build_chunk_aad_validation_errors():
+    """Invalid parameters in build_chunk_aad must raise ValueError."""
+    with pytest.raises(ValueError, match="file_id must be a valid non-empty string"):
+        build_chunk_aad("", 0, 1)
+
+    with pytest.raises(ValueError, match="chunk_index must be non-negative"):
+        build_chunk_aad("a" * 32, -1, 1)
+
+    with pytest.raises(ValueError, match="total_chunks must be positive"):
+        build_chunk_aad("a" * 32, 0, 0)
+
+    with pytest.raises(ValueError, match="chunk_index .* cannot exceed or equal total_chunks"):
+        build_chunk_aad("a" * 32, 3, 3)
+
+
+def test_chunk_encryption_with_aad_success():
+    """Encrypting with canonical AAD and decrypting with the same AAD succeeds."""
+    key = derive_key("Password123", generate_salt())
+    plaintext = b"Payload with associated authenticated data."
+    file_id = "0123456789abcdef0123456789abcdef"
+    aad = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=1)
+
+    nonce, packaged = encrypt_chunk(plaintext, key, associated_data=aad)
+    decrypted = decrypt_chunk(packaged, key, expected_nonce=nonce, associated_data=aad)
+    assert decrypted == plaintext
+
+
+def test_chunk_decryption_rejects_wrong_file_id_aad():
+    """Decryption must fail if the chunk is decrypted with a different file_id in AAD."""
+    key = derive_key("Password123", generate_salt())
+    plaintext = b"Confidential chunk bound to file A"
+    file_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    file_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    aad_a = build_chunk_aad(file_id=file_a, chunk_index=0, total_chunks=1)
+    aad_b = build_chunk_aad(file_id=file_b, chunk_index=0, total_chunks=1)
+
+    nonce, packaged = encrypt_chunk(plaintext, key, associated_data=aad_a)
+
+    with pytest.raises(InvalidPasswordOrDataError):
+        decrypt_chunk(packaged, key, expected_nonce=nonce, associated_data=aad_b)
+
+
+def test_chunk_decryption_rejects_wrong_chunk_index_aad():
+    """Decryption must fail if the chunk index in AAD does not match (detects chunk swapping)."""
+    key = derive_key("Password123", generate_salt())
+    plaintext = b"Chunk at index 0"
+    file_id = "cccccccccccccccccccccccccccccccc"
+
+    aad_0 = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=2)
+    aad_1 = build_chunk_aad(file_id=file_id, chunk_index=1, total_chunks=2)
+
+    nonce, packaged = encrypt_chunk(plaintext, key, associated_data=aad_0)
+
+    # Attempt decrypting with chunk_index = 1 AAD
+    with pytest.raises(InvalidPasswordOrDataError):
+        decrypt_chunk(packaged, key, expected_nonce=nonce, associated_data=aad_1)
+
+
+def test_chunk_decryption_rejects_wrong_total_chunks_aad():
+    """Decryption must fail if total_chunks in AAD does not match (detects truncation)."""
+    key = derive_key("Password123", generate_salt())
+    plaintext = b"Chunk data"
+    file_id = "dddddddddddddddddddddddddddddddd"
+
+    aad_orig = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=5)
+    aad_tampered = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=3)
+
+    nonce, packaged = encrypt_chunk(plaintext, key, associated_data=aad_orig)
+
+    with pytest.raises(InvalidPasswordOrDataError):
+        decrypt_chunk(packaged, key, expected_nonce=nonce, associated_data=aad_tampered)
+
+
+def test_chunk_decryption_rejects_missing_aad_when_encrypted_with_aad():
+    """Decryption without AAD must fail when the chunk was encrypted with AAD."""
+    key = derive_key("Password123", generate_salt())
+    plaintext = b"AAD protected chunk"
+    file_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    aad = build_chunk_aad(file_id=file_id, chunk_index=0, total_chunks=1)
+
+    nonce, packaged = encrypt_chunk(plaintext, key, associated_data=aad)
+
+    with pytest.raises(InvalidPasswordOrDataError):
+        decrypt_chunk(packaged, key, expected_nonce=nonce, associated_data=None)

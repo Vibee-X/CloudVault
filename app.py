@@ -16,7 +16,7 @@ import io
 import os
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Request, jsonify, render_template, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from crypto_service import ChecksumMismatchError, InvalidPasswordOrDataError
@@ -27,8 +27,47 @@ from storage_service import (
     StorageService,
 )
 
+
+class BoundedBytesIO(io.BytesIO):
+    """
+    In-memory byte buffer that strictly limits maximum allocated size.
+    Prevents memory exhaustion while ensuring zero bytes of plaintext are written to OS temporary files.
+    """
+    def __init__(self, max_size: int = 52428800, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_size = max_size
+
+    def write(self, b: bytes) -> int:
+        if self.tell() + len(b) > self.max_size:
+            raise RequestEntityTooLarge(
+                f"Uploaded file exceeds in-memory buffer limit of {self.max_size} bytes."
+            )
+        return super().write(b)
+
+
+class ZeroSpoolRequest(Request):
+    """
+    Custom Flask Request class that overrides Werkzeug's default file stream factory.
+
+    By default, Werkzeug routes uploaded files larger than 500 KiB to SpooledTemporaryFile,
+    spooling unencrypted plaintext to the host OS temporary directory.
+    ZeroSpoolRequest overrides _get_file_stream to provide BoundedBytesIO, ensuring that
+    all multipart file streaming remains strictly in memory and never touches disk.
+    """
+    def _get_file_stream(
+        self,
+        total_content_length: int | None,
+        content_type: str | None,
+        filename: str | None = None,
+        content_length: int | None = None,
+    ) -> io.BytesIO:
+        max_size = self.max_content_length or 52428800
+        return BoundedBytesIO(max_size=max_size)
+
+
 # Initialize Flask application
 app = Flask(__name__)
+app.request_class = ZeroSpoolRequest
 
 # Application Configuration
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "cloudvault-demo-secret-key-development")
@@ -126,6 +165,7 @@ def upload_file():
             "message": "File encrypted and stored successfully.",
             "file": {
                 "file_id": manifest["file_id"],
+                "format_version": manifest.get("format_version", "cloudvault-v1"),
                 "original_filename": manifest["original_filename"],
                 "file_size": manifest["file_size"],
                 "chunk_count": manifest["chunk_count"],

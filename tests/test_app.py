@@ -265,3 +265,97 @@ def test_delete_endpoint(client):
     # Subsequent GET returns 404
     get_res = client.get(f"/api/files/{file_id}")
     assert get_res.status_code == 404
+
+
+def test_large_upload_above_500kib_does_not_spool_plaintext_to_temp_files(client, monkeypatch):
+    """
+    TASK 1 SECURITY TEST:
+    Verifies that uploads > 500 KiB (which default Werkzeug spools to disk temp files)
+    are handled purely in-memory via ZeroSpoolRequest / BoundedBytesIO without spilling
+    unencrypted plaintext to temporary files on the host OS.
+    """
+    import tempfile
+
+    server_temp_creations = []
+    real_tmpfile = tempfile.TemporaryFile
+    real_spooled = tempfile.SpooledTemporaryFile
+    real_named = tempfile.NamedTemporaryFile
+
+    def monitored_tmpfile(*args, **kwargs):
+        server_temp_creations.append("TemporaryFile")
+        return real_tmpfile(*args, **kwargs)
+
+    def monitored_spooled(*args, **kwargs):
+        server_temp_creations.append("SpooledTemporaryFile")
+        return real_spooled(*args, **kwargs)
+
+    def monitored_named(*args, **kwargs):
+        server_temp_creations.append("NamedTemporaryFile")
+        return real_named(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", monitored_tmpfile)
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", monitored_spooled)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", monitored_named)
+
+    # 1.5 MiB payload (> 500 KiB threshold of default SpooledTemporaryFile)
+    secret_marker = b"CLASSIFIED_TOP_SECRET_PLAINTEXT_PROBE_2026_XYZ"
+    payload = secret_marker + b"M" * (1500 * 1024)
+    password = "ZeroSpoolPass2026!"
+
+    # Construct raw multipart body to avoid client-side encoder temp files
+    boundary = "----TestBoundaryZeroSpool"
+    p1 = f"--{boundary}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{password}\r\n".encode()
+    p2 = f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large_probe.dat\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+    p3 = f"\r\n--{boundary}--\r\n".encode()
+    raw_multipart = p1 + p2 + payload + p3
+
+    temp_dir = tempfile.gettempdir()
+    before_temp_files = set(os.listdir(temp_dir))
+    server_temp_creations.clear()
+
+    res = client.post(
+        "/api/upload",
+        data=raw_multipart,
+        content_type=f"multipart/form-data; boundary={boundary}",
+    )
+    assert res.status_code == 201
+    file_id = res.get_json()["file"]["file_id"]
+
+    # 1. Assert server called ZERO temporary disk file constructors
+    assert server_temp_creations == [], f"Server spooled to temp files: {server_temp_creations}"
+
+    # 2. Check any newly created files in the OS temp directory
+    after_temp_files = set(os.listdir(temp_dir))
+    new_temp_files = after_temp_files - before_temp_files
+    for fname in new_temp_files:
+        fpath = Path(temp_dir) / fname
+        try:
+            if fpath.is_file():
+                content = fpath.read_bytes()
+                assert secret_marker not in content, (
+                    f"Plaintext leak detected in OS temporary file: {fpath}!"
+                )
+        except (PermissionError, FileNotFoundError, OSError):
+            pass
+
+    # 3. Download and verify integrity
+    dl_res = client.post(f"/api/download/{file_id}", json={"password": password})
+    assert dl_res.status_code == 200
+    assert dl_res.data == payload
+    assert dl_res.headers.get("X-Integrity-Verified") == "SHA256-Matched"
+
+
+def test_bounded_bytesio_memory_limit_enforcement():
+    """
+    Verifies that BoundedBytesIO enforces its maximum memory allocation bound
+    and raises RequestEntityTooLarge if write exceeds max_size.
+    """
+    from app import BoundedBytesIO
+    from werkzeug.exceptions import RequestEntityTooLarge
+
+    buffer = BoundedBytesIO(max_size=1024)  # 1 KiB limit
+    buffer.write(b"X" * 512)
+    assert buffer.tell() == 512
+
+    with pytest.raises(RequestEntityTooLarge):
+        buffer.write(b"X" * 600)  # Exceeds 1024 bytes

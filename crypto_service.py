@@ -90,14 +90,57 @@ def derive_key(password: str, salt: bytes) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
-def encrypt_chunk(chunk_bytes: bytes, key: bytes, nonce: bytes | None = None) -> Tuple[bytes, bytes]:
+# Format version identifier for cryptographic domain separation
+FORMAT_VERSION = "cloudvault-v1"
+
+
+def build_chunk_aad(
+    file_id: str,
+    chunk_index: int,
+    total_chunks: int,
+    version: str = FORMAT_VERSION,
+) -> bytes:
     """
-    Encrypts a plaintext chunk using AES-256-GCM.
+    Constructs canonical associated authenticated data (AAD) for AES-256-GCM.
+    Cryptographically binds the chunk to its file ID, position, total chunk count, and format version.
+
+    Canonical format: "version:file_id:chunk_index:total_chunks"
+
+    Args:
+        file_id: 32-character hexadecimal file identifier.
+        chunk_index: 0-indexed position of this chunk.
+        total_chunks: Total number of chunks in the file (must be >= 1).
+        version: Format identifier (default: "cloudvault-v1").
+
+    Returns:
+        Canonical AAD encoded as bytes.
+    """
+    if not file_id or not isinstance(file_id, str):
+        raise ValueError("file_id must be a valid non-empty string.")
+    if chunk_index < 0:
+        raise ValueError("chunk_index must be non-negative.")
+    if total_chunks <= 0:
+        raise ValueError("total_chunks must be positive.")
+    if chunk_index >= total_chunks:
+        raise ValueError(f"chunk_index ({chunk_index}) cannot exceed or equal total_chunks ({total_chunks}).")
+
+    return f"{version}:{file_id}:{chunk_index}:{total_chunks}".encode("utf-8")
+
+
+def encrypt_chunk(
+    chunk_bytes: bytes,
+    key: bytes,
+    nonce: bytes | None = None,
+    associated_data: bytes | None = None,
+) -> Tuple[bytes, bytes]:
+    """
+    Encrypts a plaintext chunk using AES-256-GCM with optional associated data (AAD).
     
     Args:
         chunk_bytes: Plaintext data (can be 0 bytes for empty file chunk).
         key: 32-byte derived AES key.
         nonce: Optional 12-byte nonce (if None, a fresh one is generated).
+        associated_data: Optional authenticated associated data (e.g. canonical chunk AAD).
         
     Returns:
         Tuple of (nonce, combined_chunk_data):
@@ -114,21 +157,27 @@ def encrypt_chunk(chunk_bytes: bytes, key: bytes, nonce: bytes | None = None) ->
 
     aesgcm = AESGCM(key)
     # encrypt returns ciphertext concatenated with 16-byte authentication tag
-    ciphertext_and_tag = aesgcm.encrypt(nonce, chunk_bytes, associated_data=None)
+    ciphertext_and_tag = aesgcm.encrypt(nonce, chunk_bytes, associated_data=associated_data)
     
     # Prepend nonce so the chunk file is self-contained: [12-byte Nonce][Ciphertext][16-byte Tag]
     packaged_data = nonce + ciphertext_and_tag
     return nonce, packaged_data
 
 
-def decrypt_chunk(packaged_chunk: bytes, key: bytes, expected_nonce: bytes | None = None) -> bytes:
+def decrypt_chunk(
+    packaged_chunk: bytes,
+    key: bytes,
+    expected_nonce: bytes | None = None,
+    associated_data: bytes | None = None,
+) -> bytes:
     """
-    Decrypts an AES-256-GCM packaged chunk ([Nonce 12B][Ciphertext][Tag 16B]).
+    Decrypts an AES-256-GCM packaged chunk ([Nonce 12B][Ciphertext][Tag 16B]) with AAD verification.
     
     Args:
         packaged_chunk: Binary content of the encrypted chunk.
         key: 32-byte derived AES key.
         expected_nonce: Optional expected nonce for cross-verification.
+        associated_data: Optional authenticated associated data that must match encryption.
         
     Returns:
         Decrypted plaintext bytes.
@@ -155,7 +204,7 @@ def decrypt_chunk(packaged_chunk: bytes, key: bytes, expected_nonce: bytes | Non
 
     aesgcm = AESGCM(key)
     try:
-        plaintext = aesgcm.decrypt(nonce, ciphertext_and_tag, associated_data=None)
+        plaintext = aesgcm.decrypt(nonce, ciphertext_and_tag, associated_data=associated_data)
         return plaintext
     except InvalidTag as exc:
         raise InvalidPasswordOrDataError(
