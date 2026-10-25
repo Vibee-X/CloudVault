@@ -1,0 +1,31 @@
+# Python virtual environment
+.venv/
+venv/
+ENV/
+env/
+
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Pytest & coverage cache
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local environment configuration
+.env
+
+# CloudVault local storage (encrypted chunks and manifests)
+# Keeps uploaded files out of version control
+storage/
+instance/
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/

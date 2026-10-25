@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CloudVault - Secure Cloud File Storage</title>
+  <meta name="description" content="Zero-knowledge, chunk-encrypted file vault using AES-256-GCM and Scrypt key derivation.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Header / Navigation -->
+  <header class="app-header">
+    <div class="header-container">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <rect x="9" y="9" width="6" height="5" rx="1"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">CloudVault</h1>
+          <p class="brand-subtitle">Secure Chunk-Encrypted Cloud Storage</p>
+        </div>
+      </div>
+
+      <div class="header-badges">
+        <span class="badge badge-cipher">AES-256-GCM</span>
+        <span class="badge badge-kdf">Scrypt KDF</span>
+        <span class="badge badge-chunk">1 MiB Chunks</span>
+        <span class="badge badge-status" id="system-status-badge">
+          <span class="status-dot"></span> System Ready
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <!-- Quick Stats Bar -->
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-files">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+          </svg>
+        </div>
+        <div class="stat-data">
+          <div class="stat-value" id="stat-total-files">0</div>
+          <div class="stat-label">Stored Files</div>
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-chunks">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7"></rect>
+            <rect x="14" y="3" width="7" height="7"></rect>
+            <rect x="14" y="14" width="7" height="7"></rect>
+            <rect x="3" y="14" width="7" height="7"></rect>
+          </svg>
+        </div>
+        <div class="stat-data">
+          <div class="stat-value" id="stat-total-chunks">0</div>
+          <div class="stat-label">Encrypted Chunks</div>
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-size">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+        </div>
+        <div class="stat-data">
+          <div class="stat-value" id="stat-total-size">0 B</div>
+          <div class="stat-label">Encrypted Storage</div>
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-security">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <div class="stat-data">
+          <div class="stat-value text-emerald">Zero-Plaintext</div>
+          <div class="stat-label">Disk Storage Policy</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Two-Column Layout: Upload Section & Vault Explorer -->
+    <div class="content-columns">
+      
+      <!-- Upload Card -->
+      <section class="card upload-card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">Encrypt & Upload File</h2>
+            <p class="card-subtitle">Split into 1 MiB chunks with per-chunk AES-256-GCM nonces</p>
+          </div>
+          <span class="pill-secure">Client-Zero Plaintext</span>
+        </div>
+
+        <form id="upload-form" class="upload-form" autocomplete="off">
+          <!-- Drag & Drop Zone -->
+          <div class="drop-zone" id="drop-zone">
+            <input type="file" id="file-input" class="file-input" required>
+            <div class="drop-zone-content" id="drop-zone-content">
+              <div class="drop-zone-icon">
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </div>
+              <p class="drop-zone-title">Drag & drop your file here, or <span class="highlight">browse</span></p>
+              <p class="drop-zone-hint">Supports any file type up to 50 MiB (including empty files)</p>
+            </div>
+            
+            <!-- Selected File Preview -->
+            <div class="selected-file-preview" id="selected-file-preview" style="display: none;">
+              <div class="preview-info">
+                <span class="preview-filename" id="preview-filename">filename.pdf</span>
+                <span class="preview-size" id="preview-size">0 KB</span>
+                <span class="preview-chunks" id="preview-chunks">Estimated: 1 chunk</span>
+              </div>
+              <button type="button" class="btn-clear-file" id="btn-clear-file" title="Remove file">&times;</button>
+            </div>
+          </div>
+
+          <!-- Password Field -->
+          <div class="form-group">
+            <div class="label-row">
+              <label for="upload-password" class="form-label">Encryption Password</label>
+              <span class="label-hint">Never stored on disk or server</span>
+            </div>
+            <div class="password-input-wrapper">
+              <input 
+                type="password" 
+                id="upload-password" 
+                class="form-input" 
+                placeholder="Enter a strong passphrase" 
+                required 
+                minlength="4"
+              >
+              <button type="button" class="btn-toggle-password" id="btn-toggle-upload-pass" tabindex="-1" title="Show/Hide Password">
+                <svg class="eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg class="eye-closed" style="display:none;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+            </div>
+            <!-- Password Strength Bar -->
+            <div class="strength-meter">
+              <div class="strength-bar" id="strength-bar"></div>
+            </div>
+            <div class="strength-label" id="strength-label">Enter at least 4 characters</div>
+          </div>
+
+          <!-- Cryptography Flow Info Box -->
+          <div class="crypto-flow-info">
+            <div class="flow-step">
+              <span class="step-num">1</span>
+              <span>Scrypt generates 256-bit key using unique per-file salt</span>
+            </div>
+            <div class="flow-step">
+              <span class="step-num">2</span>
+              <span>File sliced into 1 MiB chunks &amp; encrypted with unique nonces</span>
+            </div>
+            <div class="flow-step">
+              <span class="step-num">3</span>
+              <span>Only encrypted chunks &amp; metadata manifest saved</span>
+            </div>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="upload-progress-container" id="upload-progress-container" style="display: none;">
+            <div class="progress-info">
+              <span id="upload-status-text">Encrypting &amp; uploading...</span>
+              <span id="upload-percentage">0%</span>
+            </div>
+            <div class="progress-bar-track">
+              <div class="progress-bar-fill" id="upload-progress-fill"></div>
+            </div>
+          </div>
+
+          <!-- Submit Button -->
+          <button type="submit" class="btn btn-primary btn-block" id="btn-upload">
+            <svg class="btn-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <line x1="12" y1="8" x2="12" y2="14"></line>
+              <line x1="9" y1="11" x2="15" y2="11"></line>
+            </svg>
+            <span id="btn-upload-text">Encrypt &amp; Store in Vault</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- Vault File List Card -->
+      <section class="card vault-card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">Vault Files</h2>
+            <p class="card-subtitle">Encrypted chunks stored with SHA-256 integrity verification</p>
+          </div>
+          <div class="vault-actions">
+            <input type="text" id="vault-search" class="search-input" placeholder="Search files...">
+            <button class="btn btn-secondary btn-icon-only" id="btn-refresh" title="Refresh file list">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <polyline points="1 20 1 14 7 14"></polyline>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Files List Container -->
+        <div class="files-container" id="files-container">
+          <!-- Loading state -->
+          <div class="empty-state" id="files-loading">
+            <div class="spinner"></div>
+            <p>Scanning encrypted storage...</p>
+          </div>
+
+          <!-- Empty state -->
+          <div class="empty-state" id="files-empty" style="display: none;">
+            <div class="empty-icon">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </div>
+            <h3>Your Vault is Empty</h3>
+            <p>Upload a file to split it into encrypted chunks and store it safely.</p>
+          </div>
+
+          <!-- File List Table -->
+          <div class="table-responsive" id="files-table-wrapper" style="display: none;">
+            <table class="vault-table">
+              <thead>
+                <tr>
+                  <th>File Details</th>
+                  <th>Original Size</th>
+                  <th>Chunks</th>
+                  <th>Integrity (SHA-256)</th>
+                  <th>Date Stored</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="files-table-body">
+                <!-- Dynamically populated -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <!-- Download & Decrypt Password Modal -->
+  <div class="modal-overlay" id="download-modal" style="display: none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-icon modal-icon-download">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+        </div>
+        <div>
+          <h3 class="modal-title">Decrypt &amp; Download File</h3>
+          <p class="modal-subtitle" id="download-filename">filename.pdf</p>
+        </div>
+        <button class="modal-close" id="btn-close-download-modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <p class="modal-description">
+          Enter the encryption passphrase used when uploading this file. 
+          CloudVault will derive the key via Scrypt, decrypt each chunk with AES-256-GCM, 
+          reconstruct the file, and verify its SHA-256 hash.
+        </p>
+
+        <form id="download-form">
+          <input type="hidden" id="download-file-id">
+          <div class="form-group">
+            <label for="download-password" class="form-label">Decryption Password</label>
+            <div class="password-input-wrapper">
+              <input 
+                type="password" 
+                id="download-password" 
+                class="form-input" 
+                placeholder="Enter decryption password" 
+                required
+              >
+              <button type="button" class="btn-toggle-password" id="btn-toggle-download-pass" tabindex="-1">
+                <svg class="eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg class="eye-closed" style="display:none;" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Download Status Message -->
+          <div class="alert-box" id="download-alert" style="display: none;"></div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" id="btn-cancel-download">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-confirm-download">
+              <span id="btn-download-spinner" class="spinner-small" style="display: none;"></span>
+              <span id="btn-download-text">Decrypt &amp; Download</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Educational Cryptography Inspector Modal -->
+  <div class="modal-overlay" id="inspector-modal" style="display: none;">
+    <div class="modal-card modal-large">
+      <div class="modal-header">
+        <div class="modal-icon modal-icon-inspect">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+        </div>
+        <div>
+          <h3 class="modal-title">Cryptographic Manifest &amp; Chunks Inspector</h3>
+          <p class="modal-subtitle" id="inspect-filename">filename.pdf</p>
+        </div>
+        <button class="modal-close" id="btn-close-inspect-modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Verification Banner -->
+        <div class="security-seal-banner">
+          <div class="seal-icon">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <polyline points="9 12 11 14 15 10"></polyline>
+            </svg>
+          </div>
+          <div>
+            <strong>Zero-Plaintext Storage Confirmed</strong>
+            <p>The disk contains only encrypted chunk payloads and metadata. Passwords and derived keys are never stored.</p>
+          </div>
+        </div>
+
+        <!-- Manifest Highlights -->
+        <div class="inspect-grid">
+          <div class="inspect-item">
+            <span class="inspect-label">File ID (UUID Hex)</span>
+            <span class="inspect-value mono-text" id="inspect-file-id">-</span>
+          </div>
+          <div class="inspect-item">
+            <span class="inspect-label">Original File Size</span>
+            <span class="inspect-value" id="inspect-file-size">-</span>
+          </div>
+          <div class="inspect-item">
+            <span class="inspect-label">Per-File Salt (Hex)</span>
+            <span class="inspect-value mono-text" id="inspect-salt">-</span>
+          </div>
+          <div class="inspect-item">
+            <span class="inspect-label">Key Derivation Function</span>
+            <span class="inspect-value" id="inspect-kdf">Scrypt (N=16384, r=8, p=1, 256-bit)</span>
+          </div>
+          <div class="inspect-item inspect-full">
+            <span class="inspect-label">Original SHA-256 Hash</span>
+            <span class="inspect-value mono-text" id="inspect-sha256">-</span>
+          </div>
+        </div>
+
+        <!-- Chunk Breakdown Table -->
+        <h4 class="section-title">Encrypted Chunks Breakdown (<span id="inspect-chunk-count">0</span> Chunks)</h4>
+        <div class="table-responsive">
+          <table class="chunk-table">
+            <thead>
+              <tr>
+                <th>Chunk #</th>
+                <th>Storage Filename</th>
+                <th>AES-GCM Nonce (96-bit)</th>
+                <th>Encrypted Size</th>
+                <th>Chunk SHA-256</th>
+              </tr>
+            </thead>
+            <tbody id="inspect-chunks-body">
+              <!-- Dynamically populated -->
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Raw JSON Toggle -->
+        <div class="raw-json-section">
+          <button class="btn btn-text" id="btn-toggle-json">Show Raw JSON Manifest</button>
+          <pre class="json-viewer" id="inspect-raw-json" style="display: none;"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Confirmation Modal -->
+  <div class="modal-overlay" id="delete-modal" style="display: none;">
+    <div class="modal-card modal-small">
+      <div class="modal-header">
+        <div class="modal-icon modal-icon-delete">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+          </svg>
+        </div>
+        <div>
+          <h3 class="modal-title">Delete File</h3>
+          <p class="modal-subtitle">Permanently delete encrypted chunks</p>
+        </div>
+        <button class="modal-close" id="btn-close-delete-modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>Are you sure you want to delete <strong id="delete-filename">filename</strong>?</p>
+        <p class="text-muted">All encrypted chunk files (.enc) and the metadata manifest will be purged immediately from storage.</p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-delete">Cancel</button>
+          <button type="button" class="btn btn-danger" id="btn-confirm-delete">Delete Permanently</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Footer -->
+  <footer class="app-footer">
+    <div class="footer-container">
+      <p>CloudVault &copy; 2026 &bull; Secure Cloud File Storage Project &bull; AES-256-GCM + Scrypt KDF</p>
+      <p class="footer-note">College Mini-Project Demonstration &bull; Zero-Plaintext Storage Architecture</p>
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
