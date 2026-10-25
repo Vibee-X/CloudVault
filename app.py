@@ -27,6 +27,7 @@ from crypto_service import ChecksumMismatchError, InvalidPasswordOrDataError
 from storage_service import (
     FileNotFoundStorageError,
     InvalidIdentifierError,
+    S3StorageBackend,
     StorageError,
     StorageService,
 )
@@ -154,10 +155,12 @@ def index():
 @app.route("/api/health", methods=["GET"])
 def health_check():
     """System health check endpoint."""
+    backend_type = "s3" if isinstance(storage.backend, S3StorageBackend) else "local_filesystem"
     return jsonify({
         "status": "healthy",
         "service": "CloudVault",
-        "storage": "local_filesystem_encrypted",
+        "storage": f"{backend_type}_encrypted",
+        "backend": backend_type,
         "algorithm": "AES-256-GCM",
         "kdf": "Scrypt",
     }), 200
@@ -386,5 +389,6 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     # Task 3: Default debug=False for security. Set FLASK_DEBUG=true for development.
     debug = os.environ.get("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
-    print(f"[*] CloudVault running on http://127.0.0.1:{port}")
+    backend_name = "Amazon S3" if isinstance(storage.backend, S3StorageBackend) else "Local Filesystem"
+    print(f"[*] CloudVault running on http://127.0.0.1:{port} [Storage: {backend_name}]")
     app.run(host="127.0.0.1", port=port, debug=debug)

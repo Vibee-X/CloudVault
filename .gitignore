@@ -14,8 +14,13 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Local environment configuration
+# Local environment configuration & AWS credentials
 .env
+.env.*
+!.env.example
+.aws/
+*.pem
+*.key
 
 # CloudVault local storage (encrypted chunks and manifests)
 # Keeps uploaded files out of version control

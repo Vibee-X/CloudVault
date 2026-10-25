@@ -1,7 +1,7 @@
 # CloudVault 🔐
 ### Secure Cloud File Storage — College Mini-Project
 
-CloudVault is a lightweight, beginner-friendly cloud storage application demonstrating **authenticated chunked encryption (AES-256-GCM)**, **password-based key derivation (Scrypt)**, and **cryptographic integrity verification (SHA-256)**.
+CloudVault is a lightweight, beginner-friendly cloud storage application demonstrating **authenticated chunked encryption (AES-256-GCM)**, **password-based key derivation (Scrypt)**, and **cryptographic integrity verification (SHA-256)** with dual storage backends: **Local Filesystem** and **Amazon S3**.
 
 ---
 
@@ -10,13 +10,14 @@ CloudVault is a lightweight, beginner-friendly cloud storage application demonst
 1. **Chunked Storage (1 MiB Blocks)**: Large files are sliced into 1 MiB (1,048,576 bytes) chunks to support scalable storage and low-memory streaming.
 2. **AES-256-GCM Authenticated Encryption**: Every chunk is encrypted with AES-256-GCM using an authenticated 128-bit tag and a unique, cryptographically random 96-bit nonce per chunk.
 3. **Scrypt Key Derivation**: High-entropy 256-bit AES keys are derived from user passwords using a unique 128-bit random salt per file.
-4. **Zero-Plaintext Storage Policy**: Uploaded plaintext files are never written to disk. Only encrypted `.enc` chunk files and a small JSON metadata manifest are stored.
-5. **No Password or Key Storage**: Neither passwords nor derived encryption keys are stored on disk or kept in server memory.
-6. **SHA-256 End-to-End Integrity Verification**: Computes the original file's SHA-256 hash before encryption and verifies that the reconstructed file matches byte-for-byte upon decryption.
-7. **Safe Failure Handling**: Gracefully rejects wrong passwords, corrupted chunks, bit flips, invalid identifiers, and path traversal attempts.
-8. **Interactive Cryptography Inspector**: Educational modal in the web dashboard allowing students and evaluators to inspect per-file salts, Scrypt parameters, nonces, chunk sizes, and chunk hashes.
-9. **Per-File Management Tokens**: Cryptographically random 256-bit tokens authorize metadata inspection and file deletion — without a full login system.
-10. **Download Rate Limiting**: Brute-force password guessing is throttled (5 failed attempts per minute per client IP + file ID), returning HTTP 429.
+4. **Dual Storage Backends (Local Filesystem & Amazon S3)**: Clean storage abstraction allowing the exact same application to store encrypted data on the local filesystem (default) or in an Amazon S3 bucket.
+5. **Zero-Plaintext Storage Policy**: Uploaded plaintext files are never written to disk or uploaded to S3. Only encrypted `.enc` chunk files and a small JSON metadata manifest are stored.
+6. **No Password or Key Storage**: Neither passwords nor derived encryption keys are stored on disk, in S3, or kept in server memory.
+7. **SHA-256 End-to-End Integrity Verification**: Computes the original file's SHA-256 hash before encryption and verifies that the reconstructed file matches byte-for-byte upon decryption.
+8. **Safe Failure Handling & Rollback**: Gracefully rejects wrong passwords, corrupted chunks, bit flips, invalid identifiers, and path traversal attempts. Automatically cleans up orphan chunks on upload failures.
+9. **Interactive Cryptography Inspector**: Educational modal in the web dashboard allowing students and evaluators to inspect per-file salts, Scrypt parameters, nonces, chunk sizes, and chunk hashes.
+10. **Per-File Management Tokens**: Cryptographically random 256-bit tokens authorize metadata inspection and file deletion — without a full login system.
+11. **Download Rate Limiting**: Brute-force password guessing is throttled (5 failed attempts per minute per client IP + file ID), returning HTTP 429.
 
 ---
 
@@ -34,14 +35,27 @@ CloudVault is a lightweight, beginner-friendly cloud storage application demonst
        │
        ├─► Slice into 1 MiB Chunks
        │     │
-       │     ├─► Chunk 0 ──► Random 12B Nonce ──► AES-256-GCM ──► storage/chunks/<id>_0.enc
-       │     ├─► Chunk 1 ──► Random 12B Nonce ──► AES-256-GCM ──► storage/chunks/<id>_1.enc
-       │     └─► Chunk N ──► Random 12B Nonce ──► AES-256-GCM ──► storage/chunks/<id>_N.enc
+       │     ├─► Chunk 0 ──► Random 12B Nonce ──► AES-256-GCM ──► [Storage Backend]
+       │     ├─► Chunk 1 ──► Random 12B Nonce ──► AES-256-GCM ──► [Storage Backend]
+       │     └─► Chunk N ──► Random 12B Nonce ──► AES-256-GCM ──► [Storage Backend]
        │
        ├─► Generate 256-bit Management Token (returned to client once; SHA-256 hash stored)
        └─► Save JSON Manifest (File ID, Salt, Nonces, Hashes, Chunk Info, Token Hash)
-             ──► storage/metadata/<id>.json
+             ──► [Storage Backend]
              (NOTE: Passphrase, Key & Raw Token are discarded from memory immediately)
+
+              ┌──────────────────────────────────────────────┐
+              │              STORAGE BACKENDS                │
+              ├──────────────────────┬───────────────────────┤
+              │ Local Filesystem     │ Amazon S3             │
+              ├──────────────────────┼───────────────────────┤
+              │ storage/chunks/      │ s3://<bucket>/        │
+              │   <id>_0.enc         │   cloudvault/chunks/  │
+              │   <id>_1.enc         │     <id>/0.enc        │
+              │ storage/metadata/    │     <id>/1.enc        │
+              │   <id>.json          │   cloudvault/metadata/│
+              │                      │     <id>.json         │
+              └──────────────────────┴───────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────┐
 │                    DECRYPTION & DOWNLOAD                    │
@@ -49,16 +63,16 @@ CloudVault is a lightweight, beginner-friendly cloud storage application demonst
  [File ID] + [Passphrase]
        │
        ├─► Check Rate Limit (max 5 failures / minute / IP+file)
-       ├─► Load Manifest & Retrieve Salt
+       ├─► Fetch Manifest from Active Backend & Retrieve Salt
        ├─► Scrypt KDF(Passphrase, Salt) ──► Re-derive 256-bit AES Key
        │
-       ├─► Load each chunk in order (0 to N-1)
+       ├─► Fetch each chunk in order (0 to N-1) from Active Backend
        │     │
-       │     └─► AES-256-GCM Decrypt (Nonce + Ciphertext + Tag)
+       │     └─► AES-256-GCM Decrypt (Nonce + Ciphertext + Tag + Canonical AAD)
        │           ├─► If tag check fails ──► 401 Unauthorized (Wrong Password/Tampered)
        │           └─► If tag check passes ──► Plaintext Chunk Bytes
        │
-       ├─► Assemble chunks into complete byte stream
+       ├─► Assemble chunks into complete byte stream in memory
        ├─► Compute SHA-256 of reconstructed stream
        ├─► Assert Reconstructed SHA-256 == Original SHA-256
        └─► Stream decrypted file to user's browser
@@ -72,10 +86,11 @@ CloudVault is a lightweight, beginner-friendly cloud storage application demonst
 CloudVault/
 ├── app.py                  # Flask routes, API endpoints, rate limiting, error handling
 ├── crypto_service.py       # Scrypt KDF, AES-256-GCM chunk encryption/decryption, SHA-256
+├── storage_backends.py     # Clean storage abstraction: LocalStorageBackend and S3StorageBackend
 ├── storage_service.py      # Chunk splitting, manifest persistence, management tokens, reconstruction
-├── requirements.txt        # Flask, cryptography, pytest dependencies
+├── requirements.txt        # Flask, cryptography, pytest, boto3 dependencies
 ├── .env.example            # Environment configuration template
-├── .gitignore              # Ignores venv, caches, storage/, and environment files
+├── .gitignore              # Ignores venv, caches, storage/, credentials, and environment files
 ├── README.md               # Project documentation and demo instructions
 ├── templates/
 │   └── index.html          # Responsive single-page dashboard UI
@@ -86,6 +101,7 @@ CloudVault/
     ├── __init__.py
     ├── test_crypto.py      # Unit tests for key derivation, nonces, tamper detection
     ├── test_storage.py     # Unit tests for chunking, tokens, empty files, directory safety
+    ├── test_s3_storage.py  # Unit & integration tests for Amazon S3 backend (using FakeS3Client)
     └── test_app.py         # Integration tests for Flask endpoints, auth, rate limits
 ```
 
@@ -122,21 +138,30 @@ pip install -r requirements.txt
 ```powershell
 pytest -v
 ```
-All 62 unit and integration tests will execute and pass:
+All **82 offline unit and integration tests** will execute and pass without requiring AWS credentials or network connectivity:
 - Scrypt key derivation determinism & uniqueness
-- AES-256-GCM chunk encryption & decryption
+- AES-256-GCM chunk encryption & decryption with Associated Data (AAD)
 - Unique nonce generation per chunk
 - Wrong password rejection (raises `InvalidPasswordOrDataError` / 401 Unauthorized)
 - Bit-flip tamper detection on ciphertext and tags
 - Handling 0-byte empty files and multi-chunk files (> 1 MiB)
-- Strict verification that **zero plaintext copies exist on disk**
+- Strict verification that **zero plaintext copies exist on disk or in S3**
 - Path traversal defense & input sanitization
 - Management token generation, validation, and fail-closed legacy handling
 - Download rate limiting (HTTP 429 after 5 failed attempts per minute)
-- Flask debug mode defaults to `False`
-- Unsafe innerHTML replaced with safe DOM construction
+- Safe transmission of tokens via request headers and request body
+- S3 chunk upload/retrieval, manifest persistence, and pagination with `ContinuationToken`
+- S3 partial upload cleanup on mid-stream failures
+- S3 end-to-end Flask integration test
 
-### 5. Launch the Application
+---
+
+## 💻 Running the Application
+
+### Option A: Local Mode (Default — No AWS Account Needed)
+
+By default, CloudVault uses the local filesystem backend. No environment variables are required:
+
 ```powershell
 python app.py
 ```
@@ -144,33 +169,169 @@ Open your browser and navigate to:
 ```
 http://127.0.0.1:5000
 ```
+Encrypted chunks are stored in `storage/chunks/` and manifests in `storage/metadata/`.
+
+---
+
+### Option B: Amazon S3 Storage Mode
+
+To store encrypted chunks and manifests in an Amazon S3 bucket, set the environment variables in PowerShell before launching:
+
+```powershell
+# 1. Select the S3 storage backend
+$env:CLOUDVAULT_STORAGE_BACKEND = "s3"
+
+# 2. Specify your S3 bucket name (required in S3 mode)
+$env:AWS_S3_BUCKET = "my-secure-cloudvault-bucket"
+
+# 3. (Optional) Set AWS region and S3 object prefix
+$env:AWS_REGION = "us-east-1"
+$env:CLOUDVAULT_S3_PREFIX = "cloudvault/"
+
+# 4. Launch the application
+python app.py
+```
+
+> [!WARNING]
+> If `CLOUDVAULT_STORAGE_BACKEND=s3` is set but `AWS_S3_BUCKET` is missing or empty, CloudVault will fail immediately on startup with `StorageConfigurationError`. It will **never silently fall back** to local storage, preventing false assumptions about where your data is stored.
+
+---
+
+## ☁️ Amazon S3 Setup Guide
+
+To use Amazon S3 with CloudVault, follow these security best practices in the AWS Management Console:
+
+### 1. Create a Private S3 Bucket Manually
+1. Open the [Amazon S3 Console](https://console.aws.amazon.com/s3/).
+2. Click **Create bucket**.
+3. Choose a globally unique bucket name (e.g., `cloudvault-eval-demo-2026`).
+4. Select your preferred AWS Region (e.g., `us-east-1`).
+5. **Enable all four "Block Public Access" settings**:
+   - ☑️ *Block public access to buckets and objects granted through new access control lists (ACLs)*
+   - ☑️ *Block public access to buckets and objects granted through any access control lists (ACLs)*
+   - ☑️ *Block public access to buckets and objects granted through new public bucket or access point policies*
+   - ☑️ *Block public and cross-account access to buckets and objects through any public bucket or access point policies*
+6. Keep **Bucket Versioning** disabled (or enabled if you wish to track manifest history).
+7. Keep **Default Encryption** enabled (Amazon S3-managed keys `SSE-S3` or `SSE-KMS`).
+   > CloudVault's AES-256-GCM encryption is applied **before** transmission, giving you client-side envelope protection in addition to S3 server-side encryption.
+8. Click **Create bucket**.
+
+---
+
+### 2. Configure AWS Credentials Securely
+
+CloudVault uses Boto3's standard credential provider chain. **Never hardcode AWS credentials in code or Git.**
+
+Choose one of these secure methods:
+
+#### Method 1: AWS CLI Profile (Recommended for Development)
+Run the AWS CLI configuration command:
+```powershell
+aws configure
+```
+Enter your AWS Access Key ID, Secret Access Key, default region (e.g., `us-east-1`), and output format (`json`). Boto3 will automatically discover these credentials from `~/.aws/credentials`.
+
+#### Method 2: Environment Variables
+Set the standard AWS credential environment variables in your active terminal:
+```powershell
+$env:AWS_ACCESS_KEY_ID = "<your-access-key-id>"
+$env:AWS_SECRET_ACCESS_KEY = "<your-secret-access-key>"
+$env:AWS_DEFAULT_REGION = "us-east-1"
+```
+
+#### Method 3: IAM Role (Recommended for EC2 / Production)
+When deployed on an AWS EC2 instance, ECS container, or Lambda function, attach an IAM role to the instance profile. Boto3 retrieves temporary, rotating credentials automatically through the AWS Instance Metadata Service (IMDS).
+
+---
+
+### 3. Minimal IAM Least-Privilege Policy
+
+Create an IAM user or role with permissions restricted strictly to the configured bucket and application prefix. Do not grant full administrative access.
+
+Attach this policy:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCloudVaultPrefixObjectActions",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::my-secure-cloudvault-bucket/cloudvault/*"
+    },
+    {
+      "Sid": "AllowCloudVaultPrefixListing",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::my-secure-cloudvault-bucket",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "cloudvault/*",
+            "cloudvault"
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+---
+
+### 4. Verifying Encrypted Objects in S3
+
+After uploading a file via CloudVault with S3 mode enabled:
+1. Open the [Amazon S3 Console](https://console.aws.amazon.com/s3/) and navigate to your bucket.
+2. Under `cloudvault/chunks/<file_id>/`, you will see:
+   - `0.enc`
+   - `1.enc` (for multi-chunk files)
+3. Under `cloudvault/metadata/`, you will see:
+   - `<file_id>.json`
+4. Inspecting any `.enc` object will reveal high-entropy encrypted ciphertext. No plaintext or passwords are ever stored.
+
+Alternatively, verify using the AWS CLI:
+```powershell
+aws s3 ls s3://my-secure-cloudvault-bucket/cloudvault/ --recursive
+```
+
+---
+
+### 5. Potential AWS Charges & Free Tier
+
+- **AWS Free Tier**: New AWS accounts receive 5 GB of standard Amazon S3 storage, 20,000 `GET` requests, and 2,000 `PUT` requests per month for 12 months.
+- **Pay-As-You-Go**: Beyond the free tier, standard storage costs approximately **$0.023 per GB/month**, `PUT` requests cost **$0.005 per 1,000 requests**, and `GET` requests cost **$0.0004 per 1,000 requests** (us-east-1).
+- For a typical college demo uploading a few files, total AWS costs will typically be **$0.00 to under $0.05**.
+- Remember to empty and delete the test bucket after your project evaluation if you no longer need it.
 
 ---
 
 ## 🔑 Management Tokens
 
-CloudVault uses **per-file management tokens** to authorize metadata inspection and file deletion without requiring a login system.
+CloudVault uses **per-file management tokens** to authorize metadata inspection and file deletion without requiring a user registration system.
 
 ### How It Works
 
-1. **On Upload**: The server generates a cryptographically random 256-bit token (`os.urandom(32).hex()`) and returns it in the upload response. Only the SHA-256 hash of this token is stored in the manifest — the raw token is never persisted on the server.
+1. **On Upload**: The server generates a cryptographically random 256-bit token (`os.urandom(32).hex()`) and returns it in the upload response. Only the SHA-256 hash of this token is stored in the manifest — the raw token is never persisted on the server or in S3.
 
-2. **Browser Storage**: The JavaScript frontend stores each file's management token in `localStorage` under the key `cloudvault_token_<file_id>`. This means tokens persist across page reloads but are scoped to the browser/device.
+2. **Browser Storage**: The JavaScript frontend stores each file's management token in `localStorage` under the key `cloudvault_token_<file_id>`. This means tokens persist across page reloads on that specific browser.
 
 3. **Authorization Enforcement**:
-   - `GET /api/files` or `POST /api/files` — requires tokens in the `X-Management-Token` header (comma-separated) or JSON request body (`{"tokens": [...]}`). Returns only files for which a valid token is provided. Returns an empty list if no tokens are sent.
-   - `GET /api/files/<file_id>` — requires a valid token for that specific file via the `X-Management-Token` request header. Returns 401 if missing, 403 if invalid. URL query parameters are explicitly rejected to prevent token leakage in access logs or browser history.
-   - `DELETE /api/files/<file_id>` — same header/body authorization as inspection. URL query parameters are rejected.
-   - `POST /api/download/<file_id>` — does **not** require a management token; the encryption password is the authorization.
+   - `POST /api/files` or `GET /api/files` — requires tokens in the JSON request body (`{"tokens": [...]}`) or `X-Management-Token` header. Returns only files for which a valid token is provided. Returns an empty list if no tokens are sent.
+   - `GET /api/files/<file_id>` — requires a valid token for that specific file via the `X-Management-Token` request header. Returns 401 if missing, 403 if invalid. URL query parameters are explicitly rejected to prevent token leakage in server access logs or browser history.
+   - `DELETE /api/files/<file_id>` — requires a valid token via `X-Management-Token` header. Returns 401 if missing, 403 if invalid.
+   - `POST /api/download/<file_id>` — does **not** require a management token; the encryption passphrase is the authorization.
 
-4. **Fail-Closed for Legacy Files**: Files created before management tokens were introduced (no `management_token_hash` in manifest) cannot be inspected or deleted through the API.
+4. **Fail-Closed for Legacy Files**: Files created without a `management_token_hash` in their manifest cannot be inspected or deleted through the API.
 
 5. **Constant-Time Comparison**: Token hashes are compared using `hmac.compare_digest()` to prevent timing side-channel attacks.
-
-### Important Notes
-
-- If you **clear your browser's localStorage**, you will lose access to management tokens. The files remain on disk but cannot be inspected or deleted via the web UI. (In a production system, you would implement a proper user account system.)
-- Management tokens are per-browser/per-device. Uploading from one browser and trying to manage from another will not work unless you manually transfer the tokens.
 
 ---
 
@@ -190,17 +351,19 @@ Rate limiting is enforced **before** the expensive Scrypt key derivation, preven
 
 ---
 
-## ⚙️ Flask Configuration
+## ⚙️ Configuration Reference
 
 | Setting | Default | Description |
 |---------|---------|-------------|
+| `CLOUDVAULT_STORAGE_BACKEND` | `local` | Storage backend to use: `local` or `s3`. |
+| `STORAGE_BASE_DIR` | `storage` | Local directory for encrypted chunks and metadata (used in local mode). |
+| `AWS_S3_BUCKET` | *(None)* | S3 bucket name (**required** when `CLOUDVAULT_STORAGE_BACKEND=s3`). |
+| `AWS_REGION` | `us-east-1` | AWS region for S3 operations. |
+| `CLOUDVAULT_S3_PREFIX` | `cloudvault/` | S3 object key prefix for chunks and metadata. |
 | `FLASK_DEBUG` | `False` | Debug mode is **off by default** for security. Set to `true` in development only. |
-| `FLASK_SECRET_KEY` | `cloudvault-demo-secret-key-development` | Session signing key. Change in production. |
+| `FLASK_SECRET_KEY` | *(Development default)* | Session signing key. Change in production. |
 | `MAX_CONTENT_LENGTH` | `52428800` (50 MiB) | Maximum upload size. |
-| `STORAGE_BASE_DIR` | `storage` | Directory for encrypted chunks and metadata. |
 | `PORT` | `5000` | Server port. |
-
-The server binds to `127.0.0.1` (loopback only) by default. For LAN access during demo, you would need to change the bind address — but be aware this application **does not use HTTPS**, so passwords would be transmitted in plaintext over the network.
 
 ---
 
@@ -209,16 +372,16 @@ The server binds to `127.0.0.1` (loopback only) by default. For LAN access durin
 When presenting this project to your professor or evaluator, follow this sequence:
 
 ### Step 1: Upload a File
-1. Open the dashboard at `http://127.0.0.1:5000`.
-2. Drag and drop any file (e.g., an image, PDF, or text file) or click browse.
+1. Launch the dashboard at `http://127.0.0.1:5000`.
+2. Drag and drop any file (e.g., an image, PDF, or document) or click browse.
 3. Notice the **password strength meter** adjust as you enter a passphrase (e.g., `CollegeDemoPass2026!`).
 4. Click **Encrypt & Store in Vault**. Notice the live chunking and upload progress bar.
 
-### Step 2: Prove "Zero Plaintext" on Disk
-1. Open the `storage/` directory in VS Code or Windows Explorer.
-2. Check `storage/chunks/`: Notice that only `.enc` files exist.
-3. Open any `.enc` file in a text editor or hex viewer. Show the evaluator that no human-readable text exists — it is pure high-entropy ciphertext with a 12-byte nonce header and 16-byte authentication tag!
-4. Check `storage/metadata/`: Open the JSON manifest. Point out the unique random salt, Scrypt parameters, chunk nonces, SHA-256 checksums, and management token hash. Show that **no password, key, or raw management token is stored**.
+### Step 2: Prove "Zero Plaintext" Stored
+1. In Local Mode: Open `storage/chunks/`. Point out that only `.enc` files exist.
+2. In S3 Mode: Open the AWS S3 Console and show that only `.enc` objects exist under `cloudvault/chunks/<id>/`.
+3. Open any `.enc` chunk in a hex viewer or text editor. Show the evaluator that no human-readable text exists — it is pure high-entropy ciphertext with a 12-byte nonce header and 16-byte authentication tag!
+4. Inspect the JSON manifest in `storage/metadata/` or `s3://<bucket>/cloudvault/metadata/`: Point out the unique random salt, Scrypt parameters, chunk nonces, SHA-256 checksums, and management token hash. Show that **no password, key, or raw management token is stored**.
 
 ### Step 3: Inspect Cryptographic Manifest
 1. In the web dashboard, click the **Inspect (Magnifying Glass)** button on the file row.
@@ -232,35 +395,32 @@ When presenting this project to your professor or evaluator, follow this sequenc
 1. Click the **Download (Arrow Down)** icon.
 2. Enter an incorrect password like `WrongPassword999` and submit.
 3. Show the evaluator that the server rejects it with **401 Unauthorized** ("Authentication failed: Incorrect password or corrupt/tampered ciphertext").
-4. Explain that AES-GCM's 16-byte authentication tag cannot be computed without the exact key, guaranteeing both confidentiality and authentication.
+4. Explain that AES-GCM's 16-byte authentication tag cannot be forged without the exact derived key.
 
-### Step 5: Demonstrate Rate Limiting (Bonus Point!)
-1. Try submitting 5 wrong passwords rapidly on the same file.
+### Step 5: Demonstrate Rate Limiting
+1. Submit 5 wrong passwords rapidly on the same file.
 2. After the 5th failed attempt, show that the server returns **429 Too Many Requests**.
-3. Explain that this prevents brute-force password guessing without permanently locking the file.
+3. Explain that this throttles brute-force key-guessing without permanently locking the file.
 
 ### Step 6: Demonstrate Successful Decryption & Integrity Verification
-1. Wait a moment for the rate limit to clear, then re-open the Download modal and enter the correct password `CollegeDemoPass2026!`.
+1. Wait for the rate-limit window to clear, then enter the correct password `CollegeDemoPass2026!`.
 2. Show the evaluator the green **Integrity Verified: SHA-256 Matched!** confirmation.
 3. Open the downloaded file to prove it is 100% identical to the original.
 
-### Step 7: Demonstrate Tamper Detection (Bonus Viva Point!)
-1. Open `storage/chunks/` and open one of the `.enc` files in a hex editor or Python script.
-2. Flip a single bit or change one byte in the ciphertext.
-3. Try downloading the file with the correct password.
-4. The server detects that the GCM authentication tag does not match the modified data, aborts immediately, and returns an authentication failure, preventing tampered data from being reconstructed!
+### Step 7: Demonstrate Tamper Detection
+1. In Local Mode (or S3 Console), flip a single byte in one of the `.enc` chunk files.
+2. Try downloading the file with the correct password.
+3. The server detects that the GCM authentication tag does not match the modified ciphertext, aborts immediately, and returns an authentication failure, preventing tampered data from being reconstructed!
 
 ---
 
 ## ⚖️ Realistic Security Considerations & Limitations
 
 > [!NOTE]
-> In an academic demonstration, acknowledging limitations shows deep engineering maturity.
+> In an academic demonstration, acknowledging architectural boundaries and limitations demonstrates engineering maturity.
 
-- **Demo vs. Enterprise Scope**: This project is designed for local demonstration without external cloud providers or database engines.
-- **Client-to-Server Transport**: In a production deployment, **TLS/HTTPS is mandatory** to protect passwords in transit between browser and server. This application currently uses plain HTTP, which means passwords are transmitted in cleartext over the network.
-- **Brute-Force & Rate Limiting**: While Scrypt is computationally intensive and memory-hard (deterring GPU cracking), and rate limiting blocks rapid guessing, a production system would also enforce account lockouts and CAPTCHA.
-- **Management Token Scope**: Tokens are stored in the browser's `localStorage` and are lost if the browser data is cleared. A production system would use a proper user authentication system (e.g., OAuth, sessions, JWT).
-- **In-Memory Rate Limiting**: The current rate limiter uses an in-memory dictionary, which resets on server restart. A production system would use Redis or a persistent store.
-- **Single Host Storage**: Chunks are stored on the local file system. An enterprise evolution would distribute chunks across cloud object stores (e.g. AWS S3, Google Cloud Storage, or MinIO) with replication.
-- **Browser-Side vs Server-Side Encryption**: In this architecture, encryption occurs on the server stream before writing to disk. A zero-knowledge client would encrypt in the browser via Web Crypto API before transmitting.
+- **Demo vs. Enterprise Scope**: This application demonstrates cryptographic primitives and storage abstractions for educational evaluation.
+- **Client-to-Server Transport**: In a production deployment, **TLS/HTTPS is mandatory** to protect passwords in transit between browser and server. When running locally via `http://127.0.0.1:5000`, passwords travel over the local loopback interface.
+- **Management Token Scope**: Tokens are stored in browser `localStorage`. If browser cache is cleared, UI management access is lost. A production application would integrate a multi-user authentication system (OAuth 2.0 / OIDC / sessions).
+- **In-Memory Rate Limiting**: The download rate limiter uses an in-memory dictionary which resets on server restart. A production system would use a distributed store such as Redis.
+- **Server-Side vs Browser-Side Encryption**: In this architecture, encryption occurs on the backend before writing to disk or S3. A zero-knowledge architecture would perform encryption inside the browser via Web Crypto API before transmitting.

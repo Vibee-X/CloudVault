@@ -4,9 +4,13 @@ CloudVault - Storage Service
 Manages file splitting into 1 MiB chunks, encrypted storage, manifest creation,
 and reconstruction during download.
 
+Supports multiple storage backends:
+- Local filesystem (default) via LocalStorageBackend
+- Amazon S3 via S3StorageBackend (selected via CLOUDVAULT_STORAGE_BACKEND=s3)
+
 Security rules enforced:
-- Plaintext data is never written to disk at any point.
-- Only encrypted chunk files (.enc) and JSON metadata manifests are persisted.
+- Plaintext data is never written to disk or uploaded to S3 at any point.
+- Only encrypted chunk files/objects (.enc) and JSON metadata manifests are persisted.
 - Path traversal defense: All identifiers validated via strict regex (UUID hex).
 - Filenames sanitized via werkzeug secure_filename with safe fallback.
 - SHA-256 integrity check performed during reconstruction.
@@ -21,11 +25,10 @@ import datetime
 import hashlib
 import hmac
 import io
-import json
 import os
 import re
 from pathlib import Path
-from typing import BinaryIO, Dict, Generator, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
 from werkzeug.utils import secure_filename
 
@@ -42,93 +45,97 @@ from crypto_service import (
     generate_salt,
     verify_sha256,
 )
+from storage_backends import (
+    FILE_ID_PATTERN,
+    FileNotFoundStorageError,
+    InvalidIdentifierError,
+    LocalStorageBackend,
+    S3StorageBackend,
+    StorageBackend,
+    StorageConfigurationError,
+    StorageError,
+    validate_file_id,
+)
 
 # Configuration Constants
 DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MiB (1,048,576 bytes)
-FILE_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 MANAGEMENT_TOKEN_BYTES = 32  # 256-bit management token
-
-
-class StorageError(Exception):
-    """Base exception for storage errors."""
-    pass
-
-
-class FileNotFoundStorageError(StorageError):
-    """Raised when a requested file or chunk does not exist."""
-    pass
-
-
-class InvalidIdentifierError(StorageError):
-    """Raised when a file ID fails regex validation or attempts path traversal."""
-    pass
 
 
 class StorageService:
     """Encapsulates chunk storage and manifest persistence for CloudVault."""
 
-    def __init__(self, base_dir: str | Path = "storage", chunk_size: int = DEFAULT_CHUNK_SIZE) -> None:
-        self.base_dir = Path(base_dir).resolve()
-        self.chunks_dir = self.base_dir / "chunks"
-        self.metadata_dir = self.base_dir / "metadata"
+    def __init__(
+        self,
+        base_dir: str | Path = "storage",
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        backend: Optional[StorageBackend] = None,
+    ) -> None:
         self.chunk_size = chunk_size
 
-        # Ensure storage subdirectories exist
-        self.chunks_dir.mkdir(parents=True, exist_ok=True)
-        self.metadata_dir.mkdir(parents=True, exist_ok=True)
+        if backend is not None:
+            self.backend = backend
+        else:
+            # Select backend from environment: default is "local"
+            backend_choice = os.environ.get("CLOUDVAULT_STORAGE_BACKEND", "local").lower().strip()
+            if backend_choice == "s3":
+                bucket = os.environ.get("AWS_S3_BUCKET", "").strip()
+                if not bucket:
+                    raise StorageConfigurationError(
+                        "Missing required configuration: 'AWS_S3_BUCKET' must be set when "
+                        "CLOUDVAULT_STORAGE_BACKEND is set to 's3'."
+                    )
+                region = os.environ.get("AWS_REGION", "us-east-1").strip()
+                prefix = os.environ.get("CLOUDVAULT_S3_PREFIX", "cloudvault/").strip()
+                self.backend = S3StorageBackend(bucket=bucket, region=region, prefix=prefix)
+            elif backend_choice in ("local", ""):
+                self.backend = LocalStorageBackend(base_dir=base_dir)
+            else:
+                raise StorageConfigurationError(
+                    f"Unsupported storage backend '{backend_choice}'. Must be 'local' or 's3'."
+                )
+
+        # Expose local directory attributes for backward compatibility with local tests
+        if isinstance(self.backend, LocalStorageBackend):
+            self.base_dir = self.backend.base_dir
+            self.chunks_dir = self.backend.chunks_dir
+            self.metadata_dir = self.backend.metadata_dir
+        else:
+            self.base_dir = Path(base_dir).resolve()
+            self.chunks_dir = None
+            self.metadata_dir = None
 
     def validate_file_id(self, file_id: str) -> str:
         """
         Validates that a file_id is a 32-character hexadecimal string.
-        Guarantees protection against path traversal attacks.
+        Guarantees protection against path traversal attacks and S3 key injection.
         """
-        if not file_id or not isinstance(file_id, str):
-            raise InvalidIdentifierError("Invalid file identifier: identifier cannot be empty.")
-        clean_id = file_id.strip().lower()
-        if not FILE_ID_PATTERN.match(clean_id):
-            raise InvalidIdentifierError(
-                f"Invalid file identifier '{file_id}'. Must be a 32-character hex UUID."
-            )
-        return clean_id
+        return validate_file_id(file_id)
 
     def sanitize_filename(self, filename: str) -> str:
-        """
-        Sanitizes uploaded filename while preserving a sensible name.
-        """
+        """Sanitizes uploaded filename while preserving a sensible name."""
         if not filename or not filename.strip():
             return "unnamed_file.bin"
-        
-        # secure_filename removes path separators and illegal characters
         cleaned = secure_filename(filename.strip())
         if not cleaned:
-            # If secure_filename stripped everything (e.g. only unicode or symbols)
             return "uploaded_file.bin"
         return cleaned
 
     def _get_manifest_path(self, file_id: str) -> Path:
-        clean_id = self.validate_file_id(file_id)
-        path = (self.metadata_dir / f"{clean_id}.json").resolve()
-        # Verify within metadata_dir
-        if not str(path).startswith(str(self.metadata_dir)):
-            raise InvalidIdentifierError("Path traversal attempt detected in manifest lookup.")
-        return path
+        """Internal helper for local backend path resolution (used in local tests)."""
+        if hasattr(self.backend, "_get_manifest_path"):
+            return self.backend._get_manifest_path(file_id)
+        raise StorageError("Path lookup is only supported for local storage backend.")
 
     def _get_chunk_path(self, file_id: str, chunk_index: int) -> Path:
-        clean_id = self.validate_file_id(file_id)
-        if chunk_index < 0:
-            raise ValueError("Chunk index must be non-negative.")
-        path = (self.chunks_dir / f"{clean_id}_{chunk_index}.enc").resolve()
-        # Verify within chunks_dir
-        if not str(path).startswith(str(self.chunks_dir)):
-            raise InvalidIdentifierError("Path traversal attempt detected in chunk lookup.")
-        return path
+        """Internal helper for local backend chunk path resolution (used in local tests)."""
+        if hasattr(self.backend, "_get_chunk_path"):
+            return self.backend._get_chunk_path(file_id, chunk_index)
+        raise StorageError("Chunk path lookup is only supported for local storage backend.")
 
     @staticmethod
     def _generate_management_token() -> str:
-        """
-        Generates a cryptographically random management token (256-bit).
-        Returns the raw token as a hex string (64 characters).
-        """
+        """Generates a cryptographically random management token (256-bit hex)."""
         return os.urandom(MANAGEMENT_TOKEN_BYTES).hex()
 
     @staticmethod
@@ -147,13 +154,12 @@ class StorageService:
         try:
             manifest = self.get_manifest(file_id)
         except FileNotFoundStorageError:
-            raise  # Let callers handle missing files with 404
+            raise
         except StorageError:
             return False
 
         stored_hash = manifest.get("management_token_hash")
         if not stored_hash:
-            # Legacy files without a management token: fail-closed
             return False
 
         provided_hash = self._hash_management_token(raw_token)
@@ -169,26 +175,18 @@ class StorageService:
         Splits a stream into 1 MiB chunks, encrypts each chunk using AES-256-GCM
         with Scrypt key derivation, saves only encrypted chunks, and writes the manifest.
 
-        NEVER saves the plaintext file to disk.
-
-        Args:
-            file_stream: Binary file-like object (e.g. request.files['file'].stream).
-            original_filename: Name of the uploaded file.
-            password: User password used for Scrypt key derivation.
+        NEVER saves the plaintext file to disk or S3.
+        On partial failure, automatically cleans up any saved chunks before re-raising.
 
         Returns:
             Tuple of (manifest_dict, raw_management_token).
-            The raw management token is returned exactly once and must be stored
-            by the client for future metadata inspection and deletion.
         """
         if not password:
             raise ValueError("An encryption password is required.")
 
-        # Generate a secure 32-character hex identifier
         file_id = os.urandom(16).hex()
         safe_filename = self.sanitize_filename(original_filename)
 
-        # Generate management token (raw token returned to client; only hash persisted)
         raw_management_token = self._generate_management_token()
         management_token_hash = self._hash_management_token(raw_management_token)
 
@@ -205,7 +203,6 @@ class StorageService:
             file_stream.seek(cur_pos)
             total_chunks = 1 if stream_length == 0 else (stream_length + self.chunk_size - 1) // self.chunk_size
         else:
-            # If stream is non-seekable, buffer chunks in memory
             chunks_buffer = []
             chunk = file_stream.read(self.chunk_size)
             if not chunk:
@@ -222,142 +219,129 @@ class StorageService:
         total_size = 0
         chunks_metadata = []
         chunk_index = 0
+        saved_chunk_indices: List[int] = []
 
-        # Read first chunk to detect empty file vs non-empty file
-        first_chunk = file_stream.read(self.chunk_size)
+        try:
+            first_chunk = file_stream.read(self.chunk_size)
 
-        if len(first_chunk) == 0:
-            # Handle empty file (0 bytes):
-            # We encrypt a 0-byte chunk so AES-GCM authentication tag is generated,
-            # ensuring password verification is enforced during download!
-            aad = build_chunk_aad(
-                file_id=file_id,
-                chunk_index=0,
-                total_chunks=1,
-                version=FORMAT_VERSION,
-            )
-            nonce, encrypted_chunk = encrypt_chunk(b"", derived_key, associated_data=aad)
-            chunk_path = self._get_chunk_path(file_id, 0)
-
-            with open(chunk_path, "wb") as f:
-                f.write(encrypted_chunk)
-
-            chunk_hash = calculate_sha256(encrypted_chunk)
-            chunks_metadata.append({
-                "index": 0,
-                "filename": chunk_path.name,
-                "nonce": nonce.hex(),
-                "encrypted_size": len(encrypted_chunk),
-                "encrypted_sha256": chunk_hash,
-            })
-            total_size = 0
-            original_hash = sha256_hasher.hexdigest()
-            chunk_count = 1
-        else:
-            current_chunk = first_chunk
-            while current_chunk:
-                total_size += len(current_chunk)
-                sha256_hasher.update(current_chunk)
-
-                # Encrypt chunk with canonical Associated Data (AAD)
+            if len(first_chunk) == 0:
+                # Handle empty file (0 bytes)
                 aad = build_chunk_aad(
                     file_id=file_id,
-                    chunk_index=chunk_index,
-                    total_chunks=total_chunks,
+                    chunk_index=0,
+                    total_chunks=1,
                     version=FORMAT_VERSION,
                 )
-                nonce, encrypted_chunk = encrypt_chunk(
-                    current_chunk,
-                    derived_key,
-                    associated_data=aad,
-                )
-                chunk_path = self._get_chunk_path(file_id, chunk_index)
-
-                # Write directly to storage/chunks/ (ONLY encrypted data touches disk)
-                with open(chunk_path, "wb") as f:
-                    f.write(encrypted_chunk)
+                nonce, encrypted_chunk = encrypt_chunk(b"", derived_key, associated_data=aad)
+                chunk_ref = self.backend.save_chunk(file_id, 0, encrypted_chunk)
+                saved_chunk_indices.append(0)
 
                 chunk_hash = calculate_sha256(encrypted_chunk)
                 chunks_metadata.append({
-                    "index": chunk_index,
-                    "filename": chunk_path.name,
+                    "index": 0,
+                    "filename": chunk_ref,
                     "nonce": nonce.hex(),
                     "encrypted_size": len(encrypted_chunk),
                     "encrypted_sha256": chunk_hash,
                 })
+                total_size = 0
+                original_hash = sha256_hasher.hexdigest()
+                chunk_count = 1
+            else:
+                current_chunk = first_chunk
+                while current_chunk:
+                    total_size += len(current_chunk)
+                    sha256_hasher.update(current_chunk)
 
-                chunk_index += 1
-                current_chunk = file_stream.read(self.chunk_size)
+                    aad = build_chunk_aad(
+                        file_id=file_id,
+                        chunk_index=chunk_index,
+                        total_chunks=total_chunks,
+                        version=FORMAT_VERSION,
+                    )
+                    nonce, encrypted_chunk = encrypt_chunk(
+                        current_chunk,
+                        derived_key,
+                        associated_data=aad,
+                    )
+                    chunk_ref = self.backend.save_chunk(file_id, chunk_index, encrypted_chunk)
+                    saved_chunk_indices.append(chunk_index)
 
-            original_hash = sha256_hasher.hexdigest()
-            chunk_count = chunk_index
+                    chunk_hash = calculate_sha256(encrypted_chunk)
+                    chunks_metadata.append({
+                        "index": chunk_index,
+                        "filename": chunk_ref,
+                        "nonce": nonce.hex(),
+                        "encrypted_size": len(encrypted_chunk),
+                        "encrypted_sha256": chunk_hash,
+                    })
 
-        # 3. Create metadata manifest (NEVER stores password or derived key)
-        manifest = {
-            "file_id": file_id,
-            "format_version": FORMAT_VERSION,
-            "original_filename": safe_filename,
-            "file_size": total_size,
-            "chunk_size": self.chunk_size,
-            "chunk_count": chunk_count,
-            "salt": salt.hex(),
-            "algorithm": "AES-256-GCM",
-            "kdf": {
-                "name": "Scrypt",
-                "n": 16384,
-                "r": 8,
-                "p": 1,
-                "key_length": 32,
-            },
-            "original_sha256": original_hash,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "management_token_hash": management_token_hash,
-            "chunks": chunks_metadata,
-        }
+                    chunk_index += 1
+                    current_chunk = file_stream.read(self.chunk_size)
 
-        # 4. Save metadata manifest
-        manifest_path = self._get_manifest_path(file_id)
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+                original_hash = sha256_hasher.hexdigest()
+                chunk_count = chunk_index
 
-        return manifest, raw_management_token
+            # 3. Create metadata manifest
+            manifest = {
+                "file_id": file_id,
+                "format_version": FORMAT_VERSION,
+                "original_filename": safe_filename,
+                "file_size": total_size,
+                "chunk_size": self.chunk_size,
+                "chunk_count": chunk_count,
+                "salt": salt.hex(),
+                "algorithm": "AES-256-GCM",
+                "kdf": {
+                    "name": "Scrypt",
+                    "n": 16384,
+                    "r": 8,
+                    "p": 1,
+                    "key_length": 32,
+                },
+                "original_sha256": original_hash,
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "management_token_hash": management_token_hash,
+                "chunks": chunks_metadata,
+            }
+
+            # 4. Save metadata manifest
+            self.backend.save_manifest(file_id, manifest)
+            return manifest, raw_management_token
+
+        except Exception as exc:
+            # Partial upload failure: cleanup any saved chunks
+            if saved_chunk_indices:
+                try:
+                    self.backend.delete_chunks(file_id, saved_chunk_indices)
+                except Exception:
+                    pass
+            if isinstance(exc, (ValueError, StorageError)):
+                raise
+            raise StorageError(f"Upload failed: {exc}") from exc
 
     def get_manifest(self, file_id: str) -> Dict:
         """Loads and returns the metadata manifest for a given file_id."""
-        manifest_path = self._get_manifest_path(file_id)
-        if not manifest_path.exists():
-            raise FileNotFoundStorageError(f"File with ID '{file_id}' not found.")
-        
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except json.JSONDecodeError as exc:
-            raise StorageError(f"Corrupted metadata manifest for file '{file_id}'.") from exc
+        clean_id = self.validate_file_id(file_id)
+        return self.backend.get_manifest(clean_id)
 
     def list_files(self, management_tokens: Optional[List[str]] = None) -> List[Dict]:
         """
         Returns a list of stored files with user-friendly metadata.
-        Sensitive internals (like salts or nonces) are kept minimal for list view.
-
-        Authorization:
-            If management_tokens is provided, only files whose management_token_hash
-            matches one of the supplied raw tokens are returned.
-            Legacy files without management_token_hash are excluded when tokens are supplied.
+        If management_tokens is provided, only files whose management_token_hash
+        matches one of the supplied raw tokens are returned.
         """
-        # Pre-compute hashes of all supplied tokens for efficient lookup
         token_hashes = set()
         if management_tokens:
             for token in management_tokens:
                 if token:
                     token_hashes.add(self._hash_management_token(token))
 
+        all_manifests = self.backend.list_manifests()
         files = []
-        for entry in self.metadata_dir.glob("*.json"):
-            try:
-                with open(entry, "r", encoding="utf-8") as f:
-                    manifest = json.load(f)
 
-                # If tokens were supplied, filter: only include files with matching hash
+        for manifest in all_manifests:
+            try:
                 if management_tokens is not None:
                     stored_hash = manifest.get("management_token_hash", "")
                     if not stored_hash or not any(
@@ -377,7 +361,6 @@ class StorageService:
             except Exception:
                 continue
 
-        # Sort descending by creation date
         files.sort(key=lambda x: x.get("created_at") or "", reverse=True)
         return files
 
@@ -385,18 +368,6 @@ class StorageService:
         """
         Decrypts all chunks in order, reconstructs the original file in memory,
         and verifies the reconstructed SHA-256 hash against the manifest.
-        
-        Args:
-            file_id: File identifier.
-            password: User-provided password.
-            
-        Returns:
-            Tuple of (decrypted_file_bytes, manifest_dict).
-            
-        Raises:
-            FileNotFoundStorageError: If file or chunk is missing.
-            InvalidPasswordOrDataError: If password is wrong or ciphertext corrupted.
-            ChecksumMismatchError: If decrypted data SHA-256 does not match original.
         """
         manifest = self.get_manifest(file_id)
         salt_bytes = bytes.fromhex(manifest["salt"])
@@ -420,19 +391,9 @@ class StorageService:
                     f"Non-contiguous or missing chunk in manifest: expected index {expected_index}, found {chunk_index}."
                 )
 
-            chunk_path = self._get_chunk_path(file_id, chunk_index)
-
-            if not chunk_path.exists():
-                raise FileNotFoundStorageError(
-                    f"Encrypted chunk {chunk_index} for file '{file_id}' is missing from storage."
-                )
-
-            with open(chunk_path, "rb") as f:
-                packaged_chunk = f.read()
-
+            packaged_chunk = self.backend.get_chunk(file_id, chunk_index)
             expected_nonce = bytes.fromhex(chunk_info["nonce"])
 
-            # Compute canonical AAD if format_version is present (v1 format)
             if format_version:
                 aad = build_chunk_aad(
                     file_id=file_id,
@@ -441,7 +402,7 @@ class StorageService:
                     version=format_version,
                 )
             else:
-                aad = None  # Legacy format fallback
+                aad = None
 
             decrypted_chunk = decrypt_chunk(
                 packaged_chunk=packaged_chunk,
@@ -453,30 +414,17 @@ class StorageService:
 
         reconstructed_data = b"".join(reconstructed_chunks)
 
-        # Verify integrity against original SHA-256
         expected_sha256 = manifest["original_sha256"]
         verify_sha256(reconstructed_data, expected_sha256)
 
         return reconstructed_data, manifest
 
     def delete_file(self, file_id: str) -> bool:
-        """
-        Deletes all encrypted chunks and the metadata manifest for a file_id.
-        """
-        manifest = self.get_manifest(file_id)
-        
-        # Delete all chunk files
-        for chunk in manifest.get("chunks", []):
-            try:
-                chunk_path = self._get_chunk_path(file_id, chunk["index"])
-                if chunk_path.exists():
-                    chunk_path.unlink()
-            except Exception:
-                pass
+        """Deletes all encrypted chunks and the metadata manifest for a file_id."""
+        try:
+            manifest = self.get_manifest(file_id)
+            indices = [c["index"] for c in manifest.get("chunks", [])]
+        except Exception:
+            indices = None
 
-        # Delete manifest
-        manifest_path = self._get_manifest_path(file_id)
-        if manifest_path.exists():
-            manifest_path.unlink()
-
-        return True
+        return self.backend.delete_file(file_id, chunk_indices=indices)
