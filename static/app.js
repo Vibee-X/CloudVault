@@ -2,6 +2,11 @@
  * CloudVault - Client Application Logic
  * Vanilla JavaScript implementation for file upload, progress monitoring,
  * vault listing, educational cryptographic inspection, and authenticated download.
+ *
+ * Security (Milestone 2):
+ * - Management tokens stored per-file in localStorage for authorization.
+ * - All dynamic manifest values rendered via textContent (never innerHTML).
+ * - Download modal displays rate-limit (429) feedback.
  */
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -83,6 +88,52 @@ document.addEventListener("DOMContentLoaded", () => {
   const CHUNK_SIZE = 1024 * 1024; // 1 MiB
 
   // ============================================================================
+  // Management Token Storage (localStorage)
+  // ============================================================================
+  // Each file gets a unique management token stored as:
+  //   cloudvault_token_<file_id> = <raw_token>
+
+  function storeManagementToken(fileId, token) {
+    try {
+      localStorage.setItem(`cloudvault_token_${fileId}`, token);
+    } catch (e) {
+      console.warn("Could not store management token in localStorage:", e);
+    }
+  }
+
+  function getManagementToken(fileId) {
+    try {
+      return localStorage.getItem(`cloudvault_token_${fileId}`) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function removeManagementToken(fileId) {
+    try {
+      localStorage.removeItem(`cloudvault_token_${fileId}`);
+    } catch (e) {
+      // Ignore
+    }
+  }
+
+  function getAllManagementTokens() {
+    const tokens = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith("cloudvault_token_")) {
+          const val = localStorage.getItem(key);
+          if (val) tokens.push(val);
+        }
+      }
+    } catch (e) {
+      // Ignore
+    }
+    return tokens;
+  }
+
+  // ============================================================================
   // Utility Functions
   // ============================================================================
 
@@ -113,17 +164,23 @@ document.addEventListener("DOMContentLoaded", () => {
   function showToast(message, type = "info") {
     const toast = document.createElement("div");
     toast.className = `toast toast-${type}`;
-    
-    let iconSvg = "";
+
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "toast-icon";
+    // Use safe SVG creation via innerHTML on the icon container only (static SVG, no user data)
     if (type === "success") {
-      iconSvg = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+      iconSpan.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
     } else if (type === "error") {
-      iconSvg = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>`;
+      iconSpan.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>`;
     } else {
-      iconSvg = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>`;
+      iconSpan.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>`;
     }
 
-    toast.innerHTML = `${iconSvg} <span>${message}</span>`;
+    const textSpan = document.createElement("span");
+    textSpan.textContent = message;
+
+    toast.appendChild(iconSpan);
+    toast.appendChild(textSpan);
     toastContainer.appendChild(toast);
 
     setTimeout(() => {
@@ -296,6 +353,12 @@ document.addEventListener("DOMContentLoaded", () => {
         }, 800);
 
         const res = JSON.parse(xhr.responseText);
+
+        // Store management token in localStorage for this file
+        if (res.management_token && res.file && res.file.file_id) {
+          storeManagementToken(res.file.file_id, res.management_token);
+        }
+
         showToast(
           `Successfully encrypted "${res.file.original_filename}" into ${res.file.chunk_count} chunk(s)!`,
           "success"
@@ -337,7 +400,15 @@ document.addEventListener("DOMContentLoaded", () => {
     filesTableWrapper.style.display = "none";
 
     try {
-      const response = await fetch("/api/files");
+      // Multiple tokens: transmit securely via JSON request body (POST /api/files)
+      // to avoid URL exposure and header size limits.
+      const tokens = getAllManagementTokens();
+
+      const response = await fetch("/api/files", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tokens }),
+      });
       const data = await response.json();
 
       filesLoading.style.display = "none";
@@ -387,101 +458,113 @@ document.addEventListener("DOMContentLoaded", () => {
       const shortId = file.file_id ? file.file_id.substring(0, 8) + "..." : "";
       const shortHash = file.original_sha256 ? file.original_sha256.substring(0, 10) + "..." : "";
 
-      tr.innerHTML = `
-        <td>
-          <div class="file-cell">
-            <div class="file-icon">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path>
-                <polyline points="13 2 13 9 20 9"></polyline>
-              </svg>
-            </div>
-            <div class="file-name-group">
-              <span class="file-name" title="${escapeHtml(file.original_filename)}">${escapeHtml(file.original_filename)}</span>
-              <span class="file-id-sub" title="File UUID: ${file.file_id}">ID: ${shortId}</span>
-            </div>
-          </div>
-        </td>
-        <td>${formatBytes(file.file_size)}</td>
-        <td>
-          <span class="chunk-badge">${file.chunk_count} chunk${file.chunk_count !== 1 ? "s" : ""}</span>
-        </td>
-        <td>
-          <button type="button" class="hash-pill" data-hash="${file.original_sha256}" title="Click to copy full SHA-256 hash">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-            </svg>
-            ${shortHash}
-          </button>
-        </td>
-        <td>${formatDate(file.created_at)}</td>
-        <td class="text-right">
-          <div class="action-buttons">
-            <button class="btn-action btn-action-download" data-id="${file.file_id}" data-name="${escapeHtml(file.original_filename)}" title="Decrypt & Download">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="7 10 12 15 17 10"></polyline>
-                <line x1="12" y1="15" x2="12" y2="3"></line>
-              </svg>
-            </button>
-            <button class="btn-action btn-action-inspect" data-id="${file.file_id}" title="Inspect Cryptographic Manifest & Chunks">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="11" cy="11" r="8"></circle>
-                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-              </svg>
-            </button>
-            <button class="btn-action btn-action-delete" data-id="${file.file_id}" data-name="${escapeHtml(file.original_filename)}" title="Delete File & Chunks">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="3 6 5 6 21 6"></polyline>
-                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-              </svg>
-            </button>
-          </div>
-        </td>
-      `;
+      // Build cells using safe DOM construction (Task 4: no innerHTML for user data)
+      // Cell 1: File Details
+      const tdDetails = document.createElement("td");
+      const fileCell = document.createElement("div");
+      fileCell.className = "file-cell";
 
-      filesTableBody.appendChild(tr);
-    });
+      const fileIcon = document.createElement("div");
+      fileIcon.className = "file-icon";
+      fileIcon.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><polyline points="13 2 13 9 20 9"></polyline></svg>`;
 
-    // Wire up copy hash buttons
-    filesTableBody.querySelectorAll(".hash-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const hash = btn.getAttribute("data-hash");
-        navigator.clipboard.writeText(hash).then(() => {
+      const nameGroup = document.createElement("div");
+      nameGroup.className = "file-name-group";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "file-name";
+      nameSpan.title = file.original_filename || "";
+      nameSpan.textContent = file.original_filename || "";
+
+      const idSub = document.createElement("span");
+      idSub.className = "file-id-sub";
+      idSub.title = "File UUID: " + (file.file_id || "");
+      idSub.textContent = "ID: " + shortId;
+
+      nameGroup.appendChild(nameSpan);
+      nameGroup.appendChild(idSub);
+      fileCell.appendChild(fileIcon);
+      fileCell.appendChild(nameGroup);
+      tdDetails.appendChild(fileCell);
+
+      // Cell 2: File Size
+      const tdSize = document.createElement("td");
+      tdSize.textContent = formatBytes(file.file_size);
+
+      // Cell 3: Chunks
+      const tdChunks = document.createElement("td");
+      const chunkBadge = document.createElement("span");
+      chunkBadge.className = "chunk-badge";
+      chunkBadge.textContent = file.chunk_count + " chunk" + (file.chunk_count !== 1 ? "s" : "");
+      tdChunks.appendChild(chunkBadge);
+
+      // Cell 4: Hash (copy button)
+      const tdHash = document.createElement("td");
+      const hashBtn = document.createElement("button");
+      hashBtn.type = "button";
+      hashBtn.className = "hash-pill";
+      hashBtn.title = "Click to copy full SHA-256 hash";
+      hashBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+      const hashText = document.createTextNode(" " + shortHash);
+      hashBtn.appendChild(hashText);
+      hashBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(file.original_sha256 || "").then(() => {
           showToast("SHA-256 hash copied to clipboard!", "info");
         });
       });
-    });
+      tdHash.appendChild(hashBtn);
 
-    // Wire up action buttons
-    filesTableBody.querySelectorAll(".btn-action-download").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        openDownloadModal(btn.getAttribute("data-id"), btn.getAttribute("data-name"));
+      // Cell 5: Date
+      const tdDate = document.createElement("td");
+      tdDate.textContent = formatDate(file.created_at);
+
+      // Cell 6: Actions
+      const tdActions = document.createElement("td");
+      tdActions.className = "text-right";
+      const actionDiv = document.createElement("div");
+      actionDiv.className = "action-buttons";
+
+      // Download button
+      const btnDl = document.createElement("button");
+      btnDl.className = "btn-action btn-action-download";
+      btnDl.title = "Decrypt & Download";
+      btnDl.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>`;
+      btnDl.addEventListener("click", () => {
+        openDownloadModal(file.file_id, file.original_filename);
       });
-    });
 
-    filesTableBody.querySelectorAll(".btn-action-inspect").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        openInspectModal(btn.getAttribute("data-id"));
+      // Inspect button
+      const btnInsp = document.createElement("button");
+      btnInsp.className = "btn-action btn-action-inspect";
+      btnInsp.title = "Inspect Cryptographic Manifest & Chunks";
+      btnInsp.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
+      btnInsp.addEventListener("click", () => {
+        openInspectModal(file.file_id);
       });
-    });
 
-    filesTableBody.querySelectorAll(".btn-action-delete").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        openDeleteModal(btn.getAttribute("data-id"), btn.getAttribute("data-name"));
+      // Delete button
+      const btnDel = document.createElement("button");
+      btnDel.className = "btn-action btn-action-delete";
+      btnDel.title = "Delete File & Chunks";
+      btnDel.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`;
+      btnDel.addEventListener("click", () => {
+        openDeleteModal(file.file_id, file.original_filename);
       });
-    });
-  }
 
-  function escapeHtml(str) {
-    if (!str) return "";
-    return str
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#039;");
+      actionDiv.appendChild(btnDl);
+      actionDiv.appendChild(btnInsp);
+      actionDiv.appendChild(btnDel);
+      tdActions.appendChild(actionDiv);
+
+      tr.appendChild(tdDetails);
+      tr.appendChild(tdSize);
+      tr.appendChild(tdChunks);
+      tr.appendChild(tdHash);
+      tr.appendChild(tdDate);
+      tr.appendChild(tdActions);
+
+      filesTableBody.appendChild(tr);
+    });
   }
 
   // Filter Search
@@ -561,15 +644,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (response.ok) {
         // Successful decryption and SHA-256 verification
-        const integrityHeader = response.headers.get("X-Integrity-Verified");
         const hashHeader = response.headers.get("X-Original-SHA256");
 
+        // Task 4: Safe DOM construction instead of innerHTML for success alert
         downloadAlert.className = "alert-box alert-success";
-        downloadAlert.innerHTML = `
-          <strong>Integrity Verified!</strong><br>
-          AES-256-GCM auth tags matched. SHA-256 integrity check verified.<br>
-          <span style="font-family: monospace; font-size: 0.72rem;">${hashHeader || ""}</span>
-        `;
+        downloadAlert.textContent = "";
+        const strongEl = document.createElement("strong");
+        strongEl.textContent = "Integrity Verified!";
+        downloadAlert.appendChild(strongEl);
+        downloadAlert.appendChild(document.createElement("br"));
+        downloadAlert.appendChild(document.createTextNode("AES-256-GCM auth tags matched. SHA-256 integrity check verified."));
+        downloadAlert.appendChild(document.createElement("br"));
+        if (hashHeader) {
+          const hashSpan = document.createElement("span");
+          hashSpan.style.fontFamily = "monospace";
+          hashSpan.style.fontSize = "0.72rem";
+          hashSpan.textContent = hashHeader;
+          downloadAlert.appendChild(hashSpan);
+        }
         downloadAlert.style.display = "block";
 
         const blob = await response.blob();
@@ -625,7 +717,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function openInspectModal(fileId) {
     try {
-      const res = await fetch(`/api/files/${fileId}`);
+      const token = getManagementToken(fileId);
+      const res = await fetch(`/api/files/${fileId}`, {
+        headers: token ? { "X-Management-Token": token } : {},
+      });
       const data = await res.json();
 
       if (!data.success || !data.manifest) {
@@ -634,25 +729,48 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const m = data.manifest;
-      inspectFilename.textContent = m.original_filename;
-      inspectFileId.textContent = m.file_id;
-      inspectFileSize.textContent = `${formatBytes(m.file_size)} (${m.file_size.toLocaleString()} bytes)`;
-      inspectSalt.textContent = m.salt;
-      inspectKdf.textContent = `${m.kdf.name} (N=${m.kdf.n}, r=${m.kdf.r}, p=${m.kdf.p}, key_length=${m.kdf.key_length * 8}-bit)`;
-      inspectSha256.textContent = m.original_sha256;
-      inspectChunkCount.textContent = m.chunk_count;
 
-      // Populate Chunks Table
+      // Task 4: All manifest values rendered via safe textContent, never innerHTML
+      inspectFilename.textContent = m.original_filename || "";
+      inspectFileId.textContent = m.file_id || "";
+      inspectFileSize.textContent = `${formatBytes(m.file_size)} (${(m.file_size || 0).toLocaleString()} bytes)`;
+      inspectSalt.textContent = m.salt || "";
+      inspectKdf.textContent = m.kdf
+        ? `${m.kdf.name} (N=${m.kdf.n}, r=${m.kdf.r}, p=${m.kdf.p}, key_length=${m.kdf.key_length * 8}-bit)`
+        : "";
+      inspectSha256.textContent = m.original_sha256 || "";
+      inspectChunkCount.textContent = m.chunk_count || 0;
+
+      // Populate Chunks Table using safe DOM construction
       inspectChunksBody.innerHTML = "";
       (m.chunks || []).forEach((chunk) => {
         const row = document.createElement("tr");
-        row.innerHTML = `
-          <td>#${chunk.index}</td>
-          <td>${chunk.filename}</td>
-          <td title="Unique 96-bit AES-GCM nonce">${chunk.nonce}</td>
-          <td>${formatBytes(chunk.encrypted_size)}</td>
-          <td title="${chunk.encrypted_sha256}">${chunk.encrypted_sha256.substring(0, 16)}...</td>
-        `;
+
+        const tdIndex = document.createElement("td");
+        tdIndex.textContent = "#" + chunk.index;
+
+        const tdFilename = document.createElement("td");
+        tdFilename.textContent = chunk.filename || "";
+
+        const tdNonce = document.createElement("td");
+        tdNonce.title = "Unique 96-bit AES-GCM nonce";
+        tdNonce.textContent = chunk.nonce || "";
+
+        const tdSize = document.createElement("td");
+        tdSize.textContent = formatBytes(chunk.encrypted_size);
+
+        const tdHash = document.createElement("td");
+        tdHash.title = chunk.encrypted_sha256 || "";
+        tdHash.textContent = chunk.encrypted_sha256
+          ? chunk.encrypted_sha256.substring(0, 16) + "..."
+          : "";
+
+        row.appendChild(tdIndex);
+        row.appendChild(tdFilename);
+        row.appendChild(tdNonce);
+        row.appendChild(tdSize);
+        row.appendChild(tdHash);
+
         inspectChunksBody.appendChild(row);
       });
 
@@ -704,17 +822,24 @@ document.addEventListener("DOMContentLoaded", () => {
     btnConfirmDelete.textContent = "Deleting...";
 
     try {
-      const res = await fetch(`/api/files/${filePendingDelete}`, { method: "DELETE" });
+      const token = getManagementToken(filePendingDelete);
+      const res = await fetch(`/api/files/${filePendingDelete}`, {
+        method: "DELETE",
+        headers: token ? { "X-Management-Token": token } : {},
+      });
       const data = await res.json();
 
       btnConfirmDelete.disabled = false;
       btnConfirmDelete.textContent = "Delete Permanently";
-      closeDeleteModal();
 
       if (data.success) {
+        // Clean up the management token from localStorage
+        removeManagementToken(filePendingDelete);
+        closeDeleteModal();
         showToast("File and all encrypted chunks purged from disk.", "success");
         loadVaultFiles();
       } else {
+        closeDeleteModal();
         showToast(data.error || "Failed to delete file.", "error");
       }
     } catch (err) {

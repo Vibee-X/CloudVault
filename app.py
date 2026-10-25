@@ -8,12 +8,16 @@ Features:
 - Enforces AES-256-GCM chunked encryption with Scrypt key derivation.
 - Strict input validation, filename sanitization, and path traversal defenses.
 - No plaintext storage on disk at any point.
+- Per-file management tokens for metadata inspection and deletion authorization.
+- Download-attempt rate limiting to deter brute-force password guessing.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import time
+from collections import defaultdict
 from pathlib import Path
 
 from flask import Flask, Request, jsonify, render_template, request, send_file
@@ -80,6 +84,60 @@ storage = StorageService(base_dir=STORAGE_BASE_DIR)
 
 
 # ============================================================================
+# Download Rate Limiting
+# ============================================================================
+# Protects password-derived key operations against rapid brute-force attempts.
+# Tracks failed download attempts per (client_ip, file_id) pair.
+# After MAX_FAILED_ATTEMPTS within RATE_LIMIT_WINDOW_SECONDS, returns HTTP 429.
+# Does NOT permanently lock a file — the window resets automatically.
+
+MAX_FAILED_ATTEMPTS = 5
+RATE_LIMIT_WINDOW_SECONDS = 60
+
+# Structure: { (client_ip, file_id): [timestamp1, timestamp2, ...] }
+_download_failures: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+
+def _check_rate_limit(client_ip: str, file_id: str) -> bool:
+    """
+    Returns True if the (client_ip, file_id) pair has exceeded the rate limit.
+    Prunes timestamps older than the rate-limit window before checking.
+    """
+    key = (client_ip, file_id)
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+
+    # Prune expired timestamps
+    _download_failures[key] = [t for t in _download_failures[key] if t > cutoff]
+
+    return len(_download_failures[key]) >= MAX_FAILED_ATTEMPTS
+
+
+def _record_failed_attempt(client_ip: str, file_id: str) -> None:
+    """Records a failed download attempt timestamp."""
+    key = (client_ip, file_id)
+    _download_failures[key].append(time.monotonic())
+
+
+def _get_management_token_from_request() -> str | None:
+    """
+    Extracts the management token from the request.
+    Looks in the X-Management-Token header first, then in the JSON request body.
+    URL query parameters are explicitly not supported to prevent sensitive tokens
+    from leaking into web server access logs, browser history, or Referer headers.
+    """
+    token = request.headers.get("X-Management-Token")
+    if token:
+        return token.strip()
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        body_token = data.get("management_token") or data.get("token")
+        if body_token and isinstance(body_token, str):
+            return body_token.strip()
+    return None
+
+
+# ============================================================================
 # Frontend UI Route
 # ============================================================================
 
@@ -105,11 +163,40 @@ def health_check():
     }), 200
 
 
-@app.route("/api/files", methods=["GET"])
+@app.route("/api/files", methods=["GET", "POST"])
 def list_files():
-    """Lists all encrypted files with user-friendly metadata."""
+    """
+    Lists encrypted files with user-friendly metadata.
+    Requires management tokens to filter authorized files.
+    Tokens must be supplied in:
+      - X-Management-Token request header (comma-separated), OR
+      - JSON request body: {"tokens": ["token1", "token2", ...]} (for POST requests)
+    URL query parameters are explicitly ignored/rejected to prevent token
+    leakage in access logs, browser history, and proxy caches.
+    If no valid tokens are provided, returns an empty list (fail-closed).
+    """
     try:
-        files = storage.list_files()
+        raw_tokens = []
+
+        # 1. Header (GET or POST)
+        header_tokens = request.headers.get("X-Management-Token", "")
+        if header_tokens:
+            raw_tokens.extend(t.strip() for t in header_tokens.split(",") if t.strip())
+
+        # 2. JSON Request body (for POST requests with multiple tokens)
+        if request.is_json:
+            body_data = request.get_json(silent=True) or {}
+            body_tokens = body_data.get("tokens", [])
+            if isinstance(body_tokens, list):
+                raw_tokens.extend(str(t).strip() for t in body_tokens if str(t).strip())
+            elif isinstance(body_tokens, str):
+                raw_tokens.extend(t.strip() for t in body_tokens.split(",") if t.strip())
+
+        # Fail-closed: if no tokens supplied via header or body, return empty list
+        if not raw_tokens:
+            return jsonify({"success": True, "files": [], "count": 0}), 200
+
+        files = storage.list_files(management_tokens=raw_tokens)
         return jsonify({"success": True, "files": files, "count": len(files)}), 200
     except Exception as exc:
         return jsonify({"success": False, "error": f"Failed to list files: {str(exc)}"}), 500
@@ -117,8 +204,18 @@ def list_files():
 
 @app.route("/api/files/<file_id>", methods=["GET"])
 def get_file_manifest(file_id: str):
-    """Retrieves the complete metadata manifest for inspection and educational demo."""
+    """
+    Retrieves the complete metadata manifest for inspection and educational demo.
+    Requires a valid management token via X-Management-Token header.
+    """
     try:
+        token = _get_management_token_from_request()
+        if not token:
+            return jsonify({"success": False, "error": "Management token required."}), 401
+
+        if not storage.validate_management_token(file_id, token):
+            return jsonify({"success": False, "error": "Invalid management token."}), 403
+
         manifest = storage.get_manifest(file_id)
         return jsonify({"success": True, "manifest": manifest}), 200
     except InvalidIdentifierError as exc:
@@ -135,6 +232,9 @@ def upload_file():
     Accepts a file and an encryption password.
     Splits the file into 1 MiB chunks, encrypts each chunk using AES-256-GCM,
     and writes encrypted chunks to disk. Plaintext is never stored.
+
+    Returns the management token exactly once. The client must store it
+    in browser localStorage to manage the file later.
     """
     if "file" not in request.files:
         return jsonify({"success": False, "error": "No file field present in request."}), 400
@@ -155,7 +255,7 @@ def upload_file():
         }), 400
 
     try:
-        manifest = storage.store_file(
+        manifest, raw_management_token = storage.store_file(
             file_stream=file_obj.stream,
             original_filename=file_obj.filename,
             password=password,
@@ -173,6 +273,7 @@ def upload_file():
                 "original_sha256": manifest["original_sha256"],
                 "created_at": manifest["created_at"],
             },
+            "management_token": raw_management_token,
         }), 201
 
     except ValueError as exc:
@@ -186,7 +287,19 @@ def download_file(file_id: str):
     """
     Reconstructs and decrypts a file by verifying the provided password,
     decrypting all chunks, and verifying the SHA-256 integrity hash.
+
+    Rate limited: after 5 failed attempts per minute per (client_ip, file_id),
+    returns HTTP 429 Too Many Requests.
     """
+    client_ip = request.remote_addr or "unknown"
+
+    # Check rate limit BEFORE attempting expensive Scrypt key derivation
+    if _check_rate_limit(client_ip, file_id):
+        return jsonify({
+            "success": False,
+            "error": "Too many failed decryption attempts. Please wait before trying again.",
+        }), 429
+
     data = request.get_json(silent=True) or request.form
     password = data.get("password", "")
 
@@ -212,6 +325,8 @@ def download_file(file_id: str):
     except FileNotFoundStorageError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except InvalidPasswordOrDataError:
+        # Record this failed attempt for rate limiting
+        _record_failed_attempt(client_ip, file_id)
         # Crucial security requirement: Reject incorrect password safely
         return jsonify({
             "success": False,
@@ -225,8 +340,18 @@ def download_file(file_id: str):
 
 @app.route("/api/files/<file_id>", methods=["DELETE"])
 def delete_file(file_id: str):
-    """Deletes all encrypted chunks and the manifest for a file."""
+    """
+    Deletes all encrypted chunks and the manifest for a file.
+    Requires a valid management token via X-Management-Token header (or request body).
+    """
     try:
+        token = _get_management_token_from_request()
+        if not token:
+            return jsonify({"success": False, "error": "Management token required."}), 401
+
+        if not storage.validate_management_token(file_id, token):
+            return jsonify({"success": False, "error": "Invalid management token."}), 403
+
         storage.delete_file(file_id)
         return jsonify({"success": True, "message": "File deleted successfully."}), 200
     except InvalidIdentifierError as exc:
@@ -259,6 +384,7 @@ def handle_not_found(e):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    debug = os.environ.get("FLASK_DEBUG", "True").lower() in ("true", "1", "t")
+    # Task 3: Default debug=False for security. Set FLASK_DEBUG=true for development.
+    debug = os.environ.get("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
     print(f"[*] CloudVault running on http://127.0.0.1:{port}")
     app.run(host="127.0.0.1", port=port, debug=debug)

@@ -38,7 +38,7 @@ def test_store_and_reconstruct_single_chunk(temp_storage: StorageService):
     file_stream = io.BytesIO(original_data)
     password = "CorrectVaultPassword123"
 
-    manifest = temp_storage.store_file(
+    manifest, mgmt_token = temp_storage.store_file(
         file_stream=file_stream,
         original_filename="notes.txt",
         password=password,
@@ -63,7 +63,7 @@ def test_store_and_reconstruct_multi_chunk(temp_storage: StorageService):
     file_stream = io.BytesIO(original_data)
     password = "MultiChunkSecretPassword!"
 
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=file_stream,
         original_filename="large_data.bin",
         password=password,
@@ -82,7 +82,7 @@ def test_empty_file_handling(temp_storage: StorageService):
     empty_stream = io.BytesIO(b"")
     password = "PasswordForEmptyFile"
 
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=empty_stream,
         original_filename="empty.txt",
         password=password,
@@ -109,7 +109,7 @@ def test_no_plaintext_saved_to_disk(temp_storage: StorageService):
     file_stream = io.BytesIO(secret_marker)
     password = "TopSecretVaultPassword"
 
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=file_stream,
         original_filename="classified.txt",
         password=password,
@@ -128,7 +128,7 @@ def test_no_plaintext_saved_to_disk(temp_storage: StorageService):
 def test_wrong_password_reconstruction_fails(temp_storage: StorageService):
     """Reconstructing with an incorrect password raises InvalidPasswordOrDataError."""
     file_stream = io.BytesIO(b"Confidential project files.")
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=file_stream,
         original_filename="confidential.txt",
         password="RealPassword123",
@@ -142,7 +142,7 @@ def test_corrupted_chunk_fails_reconstruction(temp_storage: StorageService):
     """Tampering with a chunk on disk must be caught by AES-GCM tag check."""
     file_stream = io.BytesIO(b"Data that will be corrupted.")
     password = "SafePassword"
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=file_stream,
         original_filename="corrupt_me.txt",
         password=password,
@@ -178,7 +178,7 @@ def test_path_traversal_defense(temp_storage: StorageService):
 
 def test_list_and_delete_files(temp_storage: StorageService):
     """Listing and deleting files cleans up chunks and manifest."""
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=io.BytesIO(b"To be deleted"),
         original_filename="delete_me.txt",
         password="Pass",
@@ -212,7 +212,7 @@ def test_swapped_chunks_rejected_by_aad(temp_storage: StorageService):
     original_data = os.urandom(150 * 1024)
     password = "SecretPassword123!"
 
-    manifest = temp_storage.store_file(
+    manifest, _ = temp_storage.store_file(
         file_stream=io.BytesIO(original_data),
         original_filename="swap_test.bin",
         password=password,
@@ -243,8 +243,8 @@ def test_chunk_substitution_from_another_file_rejected_by_aad(temp_storage: Stor
     data_b = os.urandom(150 * 1024)
     password = "SharedPassword"
 
-    manifest_a = temp_storage.store_file(io.BytesIO(data_a), "file_a.bin", password)
-    manifest_b = temp_storage.store_file(io.BytesIO(data_b), "file_b.bin", password)
+    manifest_a, _ = temp_storage.store_file(io.BytesIO(data_a), "file_a.bin", password)
+    manifest_b, _ = temp_storage.store_file(io.BytesIO(data_b), "file_b.bin", password)
 
     # Replace file B's chunk 1 with file A's chunk 1
     chunk_a_1 = (temp_storage.chunks_dir / manifest_a["chunks"][1]["filename"]).read_bytes()
@@ -263,7 +263,7 @@ def test_manifest_chunk_count_tampering_rejected(temp_storage: StorageService):
     original_data = os.urandom(150 * 1024)
     password = "MySafePassword"
 
-    manifest = temp_storage.store_file(io.BytesIO(original_data), "tamper_manifest.bin", password)
+    manifest, _ = temp_storage.store_file(io.BytesIO(original_data), "tamper_manifest.bin", password)
     manifest_path = temp_storage._get_manifest_path(manifest["file_id"])
 
     # Read manifest, delete chunk 1 from chunks array
@@ -334,3 +334,78 @@ def test_legacy_file_format_reconstruction_backward_compatibility(temp_storage: 
     # Reconstruct must succeed
     reconstructed, _ = temp_storage.reconstruct_file(file_id, password)
     assert reconstructed == plaintext
+
+
+# ============================================================================
+# Milestone 2 — Management Token Tests
+# ============================================================================
+
+def test_store_file_returns_management_token(temp_storage: StorageService):
+    """store_file must return a (manifest, raw_token) tuple with a 64-char hex token."""
+    manifest, raw_token = temp_storage.store_file(
+        file_stream=io.BytesIO(b"Token test data"),
+        original_filename="token_test.txt",
+        password="TokenPass123",
+    )
+    assert isinstance(raw_token, str)
+    assert len(raw_token) == 64
+    assert all(c in "0123456789abcdef" for c in raw_token)
+    assert "management_token_hash" in manifest
+    assert len(manifest["management_token_hash"]) == 64
+
+
+def test_validate_management_token_correct(temp_storage: StorageService):
+    """validate_management_token returns True with the correct raw token."""
+    manifest, raw_token = temp_storage.store_file(
+        io.BytesIO(b"Validate me"), "validate.txt", "Password123"
+    )
+    assert temp_storage.validate_management_token(manifest["file_id"], raw_token) is True
+
+
+def test_validate_management_token_wrong(temp_storage: StorageService):
+    """validate_management_token returns False with a wrong token."""
+    manifest, raw_token = temp_storage.store_file(
+        io.BytesIO(b"Wrong token test"), "wrong.txt", "Password123"
+    )
+    assert temp_storage.validate_management_token(manifest["file_id"], "x" * 64) is False
+
+
+def test_validate_management_token_legacy_file_fail_closed(temp_storage: StorageService):
+    """Legacy files without management_token_hash must fail validation (fail-closed)."""
+    manifest, _ = temp_storage.store_file(
+        io.BytesIO(b"Legacy sim"), "legacy_sim.txt", "Password123"
+    )
+
+    # Remove management_token_hash from manifest
+    import json
+    manifest_path = temp_storage._get_manifest_path(manifest["file_id"])
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+    del m["management_token_hash"]
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(m, f)
+
+    assert temp_storage.validate_management_token(manifest["file_id"], "a" * 64) is False
+
+
+def test_list_files_filtered_by_management_tokens(temp_storage: StorageService):
+    """list_files with management_tokens only returns authorized files."""
+    manifest_a, token_a = temp_storage.store_file(
+        io.BytesIO(b"File A"), "a.txt", "Pass123"
+    )
+    manifest_b, token_b = temp_storage.store_file(
+        io.BytesIO(b"File B"), "b.txt", "Pass456"
+    )
+
+    # Only token_a → only file A
+    files = temp_storage.list_files(management_tokens=[token_a])
+    assert len(files) == 1
+    assert files[0]["file_id"] == manifest_a["file_id"]
+
+    # Both tokens → both files
+    files = temp_storage.list_files(management_tokens=[token_a, token_b])
+    assert len(files) == 2
+
+    # No tokens (None) → all files (backward compatibility)
+    files = temp_storage.list_files(management_tokens=None)
+    assert len(files) == 2

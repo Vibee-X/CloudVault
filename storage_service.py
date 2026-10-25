@@ -10,18 +10,22 @@ Security rules enforced:
 - Path traversal defense: All identifiers validated via strict regex (UUID hex).
 - Filenames sanitized via werkzeug secure_filename with safe fallback.
 - SHA-256 integrity check performed during reconstruction.
+- Per-file management tokens: A cryptographically random token is generated on
+  upload; only its SHA-256 hash is stored in the manifest. The raw token is
+  returned once and must be presented for metadata inspection and deletion.
 """
 
 from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
 from pathlib import Path
-from typing import BinaryIO, Dict, Generator, List, Tuple
+from typing import BinaryIO, Dict, Generator, List, Optional, Tuple
 
 from werkzeug.utils import secure_filename
 
@@ -42,6 +46,7 @@ from crypto_service import (
 # Configuration Constants
 DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MiB (1,048,576 bytes)
 FILE_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
+MANAGEMENT_TOKEN_BYTES = 32  # 256-bit management token
 
 
 class StorageError(Exception):
@@ -118,25 +123,63 @@ class StorageService:
             raise InvalidIdentifierError("Path traversal attempt detected in chunk lookup.")
         return path
 
+    @staticmethod
+    def _generate_management_token() -> str:
+        """
+        Generates a cryptographically random management token (256-bit).
+        Returns the raw token as a hex string (64 characters).
+        """
+        return os.urandom(MANAGEMENT_TOKEN_BYTES).hex()
+
+    @staticmethod
+    def _hash_management_token(raw_token: str) -> str:
+        """Returns SHA-256 hex digest of the raw management token."""
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    def validate_management_token(self, file_id: str, raw_token: str) -> bool:
+        """
+        Validates a management token against the hash stored in the manifest.
+        Uses constant-time comparison (hmac.compare_digest) to prevent timing attacks.
+
+        Returns True if valid, False otherwise.
+        Fail-closed: returns False if the manifest has no management_token_hash (legacy file).
+        """
+        try:
+            manifest = self.get_manifest(file_id)
+        except FileNotFoundStorageError:
+            raise  # Let callers handle missing files with 404
+        except StorageError:
+            return False
+
+        stored_hash = manifest.get("management_token_hash")
+        if not stored_hash:
+            # Legacy files without a management token: fail-closed
+            return False
+
+        provided_hash = self._hash_management_token(raw_token)
+        return hmac.compare_digest(stored_hash, provided_hash)
+
     def store_file(
         self,
         file_stream: BinaryIO,
         original_filename: str,
         password: str,
-    ) -> Dict:
+    ) -> Tuple[Dict, str]:
         """
         Splits a stream into 1 MiB chunks, encrypts each chunk using AES-256-GCM
         with Scrypt key derivation, saves only encrypted chunks, and writes the manifest.
-        
+
         NEVER saves the plaintext file to disk.
-        
+
         Args:
             file_stream: Binary file-like object (e.g. request.files['file'].stream).
             original_filename: Name of the uploaded file.
             password: User password used for Scrypt key derivation.
-            
+
         Returns:
-            Dictionary containing metadata of the stored file.
+            Tuple of (manifest_dict, raw_management_token).
+            The raw management token is returned exactly once and must be stored
+            by the client for future metadata inspection and deletion.
         """
         if not password:
             raise ValueError("An encryption password is required.")
@@ -144,6 +187,10 @@ class StorageService:
         # Generate a secure 32-character hex identifier
         file_id = os.urandom(16).hex()
         safe_filename = self.sanitize_filename(original_filename)
+
+        # Generate management token (raw token returned to client; only hash persisted)
+        raw_management_token = self._generate_management_token()
+        management_token_hash = self._hash_management_token(raw_management_token)
 
         # 1. Generate salt and derive AES key
         salt = generate_salt()
@@ -178,7 +225,7 @@ class StorageService:
 
         # Read first chunk to detect empty file vs non-empty file
         first_chunk = file_stream.read(self.chunk_size)
-        
+
         if len(first_chunk) == 0:
             # Handle empty file (0 bytes):
             # We encrypt a 0-byte chunk so AES-GCM authentication tag is generated,
@@ -191,7 +238,7 @@ class StorageService:
             )
             nonce, encrypted_chunk = encrypt_chunk(b"", derived_key, associated_data=aad)
             chunk_path = self._get_chunk_path(file_id, 0)
-            
+
             with open(chunk_path, "wb") as f:
                 f.write(encrypted_chunk)
 
@@ -264,6 +311,7 @@ class StorageService:
             },
             "original_sha256": original_hash,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "management_token_hash": management_token_hash,
             "chunks": chunks_metadata,
         }
 
@@ -272,7 +320,7 @@ class StorageService:
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
 
-        return manifest
+        return manifest, raw_management_token
 
     def get_manifest(self, file_id: str) -> Dict:
         """Loads and returns the metadata manifest for a given file_id."""
@@ -286,25 +334,46 @@ class StorageService:
         except json.JSONDecodeError as exc:
             raise StorageError(f"Corrupted metadata manifest for file '{file_id}'.") from exc
 
-    def list_files(self) -> List[Dict]:
+    def list_files(self, management_tokens: Optional[List[str]] = None) -> List[Dict]:
         """
-        Returns a list of all stored files with user-friendly metadata.
+        Returns a list of stored files with user-friendly metadata.
         Sensitive internals (like salts or nonces) are kept minimal for list view.
+
+        Authorization:
+            If management_tokens is provided, only files whose management_token_hash
+            matches one of the supplied raw tokens are returned.
+            Legacy files without management_token_hash are excluded when tokens are supplied.
         """
+        # Pre-compute hashes of all supplied tokens for efficient lookup
+        token_hashes = set()
+        if management_tokens:
+            for token in management_tokens:
+                if token:
+                    token_hashes.add(self._hash_management_token(token))
+
         files = []
         for entry in self.metadata_dir.glob("*.json"):
             try:
                 with open(entry, "r", encoding="utf-8") as f:
                     manifest = json.load(f)
-                    files.append({
-                        "file_id": manifest.get("file_id"),
-                        "original_filename": manifest.get("original_filename"),
-                        "file_size": manifest.get("file_size", 0),
-                        "chunk_count": manifest.get("chunk_count", 0),
-                        "algorithm": manifest.get("algorithm", "AES-256-GCM"),
-                        "original_sha256": manifest.get("original_sha256"),
-                        "created_at": manifest.get("created_at"),
-                    })
+
+                # If tokens were supplied, filter: only include files with matching hash
+                if management_tokens is not None:
+                    stored_hash = manifest.get("management_token_hash", "")
+                    if not stored_hash or not any(
+                        hmac.compare_digest(stored_hash, th) for th in token_hashes
+                    ):
+                        continue
+
+                files.append({
+                    "file_id": manifest.get("file_id"),
+                    "original_filename": manifest.get("original_filename"),
+                    "file_size": manifest.get("file_size", 0),
+                    "chunk_count": manifest.get("chunk_count", 0),
+                    "algorithm": manifest.get("algorithm", "AES-256-GCM"),
+                    "original_sha256": manifest.get("original_sha256"),
+                    "created_at": manifest.get("created_at"),
+                })
             except Exception:
                 continue
 
