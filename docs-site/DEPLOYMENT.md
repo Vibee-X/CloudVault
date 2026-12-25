@@ -84,7 +84,7 @@ CloudVault maintains a strict separation of concerns between its static document
 - **Default Root Object**: Set to `index.html`, ensuring requests to `https://d1wnvkorngeigk.cloudfront.net/` serve the homepage directly.
 - **Viewer Protocol Policy**: Set to `Redirect HTTP to HTTPS`. Any unencrypted HTTP request is automatically upgraded to HTTPS via a `301 Moved Permanently` redirect.
 - **SSL / TLS Termination**: Terminated at the CloudFront edge using the default CloudFront SSL/TLS certificate for `*.cloudfront.net`.
-- **AWS WAF**: Web Application Firewall (WAF) was **not enabled** for this static documentation distribution to prevent unnecessary complexity and operational costs for an academic portfolio site.
+- **AWS WAF** is optional for this static documentation site.
 - **Custom Domains**: No custom DNS records (e.g., Route 53) are configured. The distribution is accessed through the default CloudFront domain name.
 
 ---
@@ -154,14 +154,14 @@ aws cloudfront create-invalidation --distribution-id <DISTRIBUTION_ID> --paths "
 
 - **AWS Free Tier Coverage**: New AWS accounts receive 1 TB of CloudFront data transfer out and 10,000,000 HTTP/HTTPS requests per month, alongside 5 GB of standard S3 storage and 20,000 GET requests for 12 months.
 - **Pay-As-You-Go Billing**: Static website hosting with S3 and CloudFront incurs minimal operational charges, but it is **not guaranteed to be permanently free**. Beyond free-tier allowances, charges apply for S3 storage ($0.023/GB/month), S3 GET requests ($0.0004 per 1,000), CloudFront data transfer out ($0.085/GB in ap-south-1), and CloudFront invalidation paths beyond the first 1,000 free paths per month.
-- **Resource Cleanup**: When the evaluation period ends or resources are no longer required, the documentation S3 bucket, CloudFront distribution, and application storage bucket should be decommissioned to prevent unexpected billing.
+- **Resource Cleanup**: When resources are no longer required, the documentation S3 bucket, CloudFront distribution, and application storage bucket should be decommissioned to prevent unexpected billing.
 
 ---
 
-## 9. Security Limitations &amp; Educational Scope
+## 9. Security Limitations &amp; Application Scope
 
 1. **Decoupled from Backend API**: This static documentation website is entirely static and independent of the CloudVault Flask application. It **does not** provide file upload, chunking, encryption, or download API functionality.
 2. **API Isolation**: Amazon CloudFront does **not** deliver or proxy the Flask application API. The Flask backend runs independently as a Python service (`app.py`), either locally or on a separate cloud host.
 3. **No WAF / Rate Limiting on Docs**: AWS WAF is not enabled for this distribution. Static assets rely on CloudFront's native DDoS mitigation via AWS Shield Standard.
 4. **No Secrets or Credentials**: Neither AWS account IDs, IAM access keys, secret keys, passwords, nor management tokens are stored within the static website files or documentation.
-5. **Educational Prototype Statement**: CloudVault is a college mini-project built for educational review and cryptographic demonstration. It is not an enterprise multi-user SaaS platform.
+5. Run the Flask app in a trusted environment. It has no multi-user authentication.

@@ -34,7 +34,7 @@ def temp_storage():
 
 def test_store_and_reconstruct_single_chunk(temp_storage: StorageService):
     """Small file stored in a single chunk can be cleanly decrypted and reconstructed."""
-    original_data = b"Short plain text payload for college mini-project testing."
+    original_data = b"Short plain text payload for file storage testing."
     file_stream = io.BytesIO(original_data)
     password = "CorrectVaultPassword123"
 
@@ -105,7 +105,7 @@ def test_no_plaintext_saved_to_disk(temp_storage: StorageService):
     CRITICAL SECURITY CHECK:
     Verify that plaintext data NEVER appears anywhere in the storage directory on disk.
     """
-    secret_marker = b"CLASSIFIED_TOP_SECRET_COLLEGE_PROJECT_DATA_2026"
+    secret_marker = b"CLASSIFIED_TOP_SECRET_STORAGE_DATA_2026"
     file_stream = io.BytesIO(secret_marker)
     password = "TopSecretVaultPassword"
 

@@ -554,8 +554,8 @@ summary:focus-visible {
   line-height: 1.55;
 }
 
-/* Academic Project Context Cards */
-.academic-grid {
+/* Project Overview Cards */
+.overview-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 1.5rem;
@@ -1256,7 +1256,7 @@ code {
     grid-template-columns: 1fr;
     gap: 2.5rem;
   }
-  .academic-grid {
+  .overview-grid {
     grid-template-columns: 1fr;
   }
   .test-summary-grid {

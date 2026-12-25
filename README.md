@@ -1,7 +1,9 @@
 # CloudVault 🔐
-### Secure Cloud File Storage — College Mini-Project
+### Encrypted file storage for local disk and Amazon S3
 
-CloudVault is a lightweight, beginner-friendly cloud storage application demonstrating **authenticated chunked encryption (AES-256-GCM)**, **password-based key derivation (Scrypt)**, and **cryptographic integrity verification (SHA-256)** with dual storage backends: **Local Filesystem** and **Amazon S3**.
+CloudVault is a Flask application that encrypts files in 1 MiB chunks before storing them on disk or in Amazon S3. Each file uses a password-derived key. On download, CloudVault authenticates each chunk with AES-256-GCM and checks the reconstructed file against its original SHA-256 digest.
+
+Run the app on a trusted machine. The Flask server receives your password and file contents, and the app has no user accounts.
 
 ---
 
@@ -12,10 +14,10 @@ CloudVault is a lightweight, beginner-friendly cloud storage application demonst
 3. **Scrypt Key Derivation**: High-entropy 256-bit AES keys are derived from user passwords using a unique 128-bit random salt per file.
 4. **Dual Storage Backends (Local Filesystem & Amazon S3)**: Clean storage abstraction allowing the exact same application to store encrypted data on the local filesystem (default) or in an Amazon S3 bucket.
 5. **Zero-Plaintext Storage Policy**: Uploaded plaintext files are never written to disk or uploaded to S3. Only encrypted `.enc` chunk files and a small JSON metadata manifest are stored.
-6. **No Password or Key Storage**: Neither passwords nor derived encryption keys are stored on disk, in S3, or kept in server memory.
+6. **No Password or Key Storage**: The server uses passwords and derived keys in memory during processing and does not save them to disk or S3.
 7. **SHA-256 End-to-End Integrity Verification**: Computes the original file's SHA-256 hash before encryption and verifies that the reconstructed file matches byte-for-byte upon decryption.
 8. **Safe Failure Handling & Rollback**: Gracefully rejects wrong passwords, corrupted chunks, bit flips, invalid identifiers, and path traversal attempts. Automatically cleans up orphan chunks on upload failures.
-9. **Interactive Cryptography Inspector**: Educational modal in the web dashboard allowing students and evaluators to inspect per-file salts, Scrypt parameters, nonces, chunk sizes, and chunk hashes.
+9. **Interactive Cryptography Inspector**: Use the dashboard to inspect per-file salts, Scrypt parameters, nonces, chunk sizes, and chunk hashes.
 10. **Per-File Management Tokens**: Cryptographically random 256-bit tokens authorize metadata inspection and file deletion — without a full login system.
 11. **Download Rate Limiting**: Brute-force password guessing is throttled (5 failed attempts per minute per client IP + file ID), returning HTTP 429.
 
@@ -91,7 +93,7 @@ CloudVault/
 ├── requirements.txt        # Flask, cryptography, pytest, boto3 dependencies
 ├── .env.example            # Environment configuration template
 ├── .gitignore              # Ignores venv, caches, storage/, credentials, and environment files
-├── README.md               # Project documentation and demo instructions
+├── README.md               # Project documentation and usage instructions
 ├── templates/
 │   └── index.html          # Responsive single-page dashboard UI
 ├── static/
@@ -204,7 +206,7 @@ To use Amazon S3 with CloudVault, follow these security best practices in the AW
 ### 1. Create a Private S3 Bucket Manually
 1. Open the [Amazon S3 Console](https://console.aws.amazon.com/s3/).
 2. Click **Create bucket**.
-3. Choose a globally unique bucket name (e.g., `cloudvault-eval-demo-2026`).
+3. Choose a globally unique bucket name (e.g., `your-unique-cloudvault-bucket`).
 4. Select your preferred AWS Region (e.g., `us-east-1`).
 5. **Enable all four "Block Public Access" settings**:
    - ☑️ *Block public access to buckets and objects granted through new access control lists (ACLs)*
@@ -304,12 +306,9 @@ aws s3 ls s3://my-secure-cloudvault-bucket/cloudvault/ --recursive
 
 ---
 
-### 5. Potential AWS Charges & Free Tier
+### 5. AWS costs
 
-- **AWS Free Tier**: New AWS accounts receive 5 GB of standard Amazon S3 storage, 20,000 `GET` requests, and 2,000 `PUT` requests per month for 12 months.
-- **Pay-As-You-Go**: Beyond the free tier, standard storage costs approximately **$0.023 per GB/month**, `PUT` requests cost **$0.005 per 1,000 requests**, and `GET` requests cost **$0.0004 per 1,000 requests** (us-east-1).
-- For a typical college demo uploading a few files, total AWS costs will typically be **$0.00 to under $0.05**.
-- Remember to empty and delete the test bucket after your project evaluation if you no longer need it.
+S3 storage, requests, and data transfer can incur charges. Check pricing for your region and remove test objects when you finish.
 
 ---
 
@@ -361,65 +360,23 @@ Rate limiting is enforced **before** the expensive Scrypt key derivation, preven
 | `AWS_REGION` | `us-east-1` | AWS region for S3 operations. |
 | `CLOUDVAULT_S3_PREFIX` | `cloudvault/` | S3 object key prefix for chunks and metadata. |
 | `FLASK_DEBUG` | `False` | Debug mode is **off by default** for security. Set to `true` in development only. |
-| `FLASK_SECRET_KEY` | *(Development default)* | Session signing key. Change in production. |
+| `FLASK_SECRET_KEY` | Random per process | Set a private, stable signing key when sharing sessions across workers. |
 | `MAX_CONTENT_LENGTH` | `52428800` (50 MiB) | Maximum upload size. |
 | `PORT` | `5000` | Server port. |
 
 ---
 
-## 🎓 College Viva / Project Demonstration Steps
+## Try a round trip
 
-When presenting this project to your professor or evaluator, follow this sequence:
+1. Open `http://127.0.0.1:5000` and upload a disposable file larger than 1 MiB so you can see multiple chunks.
+2. Choose a unique passphrase and select **Encrypt & Store in Vault**. Keep the passphrase for the download.
+3. In the same browser, select **Inspect** to review the salt, Scrypt settings, chunk nonces, and file digest.
+4. Try downloading with an incorrect passphrase. The server should reject the request with HTTP 401.
+5. Download with the original passphrase and compare the two files using `Get-FileHash` in PowerShell.
+6. Delete the test file from the dashboard while the browser still has its management token.
 
-### Step 1: Upload a File
-1. Launch the dashboard at `http://127.0.0.1:5000`.
-2. Drag and drop any file (e.g., an image, PDF, or document) or click browse.
-3. Notice the **password strength meter** adjust as you enter a passphrase (e.g., `CollegeDemoPass2026!`).
-4. Click **Encrypt & Store in Vault**. Notice the live chunking and upload progress bar.
+## Security considerations and limitations
 
-### Step 2: Prove "Zero Plaintext" Stored
-1. In Local Mode: Open `storage/chunks/`. Point out that only `.enc` files exist.
-2. In S3 Mode: Open the AWS S3 Console and show that only `.enc` objects exist under `cloudvault/chunks/<id>/`.
-3. Open any `.enc` chunk in a hex viewer or text editor. Show the evaluator that no human-readable text exists — it is pure high-entropy ciphertext with a 12-byte nonce header and 16-byte authentication tag!
-4. Inspect the JSON manifest in `storage/metadata/` or `s3://<bucket>/cloudvault/metadata/`: Point out the unique random salt, Scrypt parameters, chunk nonces, SHA-256 checksums, and management token hash. Show that **no password, key, or raw management token is stored**.
-
-### Step 3: Inspect Cryptographic Manifest
-1. In the web dashboard, click the **Inspect (Magnifying Glass)** button on the file row.
-2. Show the evaluator the exact cryptographic parameters:
-   - 128-bit Salt in hex format
-   - Scrypt KDF configuration (`N=16384`, `r=8`, `p=1`, `key_length=32` bytes)
-   - Unique 96-bit nonces for each individual chunk
-   - SHA-256 hash for end-to-end integrity
-
-### Step 4: Demonstrate Wrong Password Rejection
-1. Click the **Download (Arrow Down)** icon.
-2. Enter an incorrect password like `WrongPassword999` and submit.
-3. Show the evaluator that the server rejects it with **401 Unauthorized** ("Authentication failed: Incorrect password or corrupt/tampered ciphertext").
-4. Explain that AES-GCM's 16-byte authentication tag cannot be forged without the exact derived key.
-
-### Step 5: Demonstrate Rate Limiting
-1. Submit 5 wrong passwords rapidly on the same file.
-2. After the 5th failed attempt, show that the server returns **429 Too Many Requests**.
-3. Explain that this throttles brute-force key-guessing without permanently locking the file.
-
-### Step 6: Demonstrate Successful Decryption & Integrity Verification
-1. Wait for the rate-limit window to clear, then enter the correct password `CollegeDemoPass2026!`.
-2. Show the evaluator the green **Integrity Verified: SHA-256 Matched!** confirmation.
-3. Open the downloaded file to prove it is 100% identical to the original.
-
-### Step 7: Demonstrate Tamper Detection
-1. In Local Mode (or S3 Console), flip a single byte in one of the `.enc` chunk files.
-2. Try downloading the file with the correct password.
-3. The server detects that the GCM authentication tag does not match the modified ciphertext, aborts immediately, and returns an authentication failure, preventing tampered data from being reconstructed!
-
----
-
-## ⚖️ Realistic Security Considerations & Limitations
-
-> [!NOTE]
-> In an academic demonstration, acknowledging architectural boundaries and limitations demonstrates engineering maturity.
-
-- **Demo vs. Enterprise Scope**: This application demonstrates cryptographic primitives and storage abstractions for educational evaluation.
 - **Client-to-Server Transport**: In a production deployment, **TLS/HTTPS is mandatory** to protect passwords in transit between browser and server. When running locally via `http://127.0.0.1:5000`, passwords travel over the local loopback interface.
 - **Management Token Scope**: Tokens are stored in browser `localStorage`. If browser cache is cleared, UI management access is lost. A production application would integrate a multi-user authentication system (OAuth 2.0 / OIDC / sessions).
 - **In-Memory Rate Limiting**: The download rate limiter uses an in-memory dictionary which resets on server restart. A production system would use a distributed store such as Redis.

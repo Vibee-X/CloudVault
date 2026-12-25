@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CloudVault — Documentation & Architectural Portfolio</title>
-  <meta name="description" content="Technical documentation and portfolio site for CloudVault: An educational cloud storage system demonstrating authenticated chunked encryption (AES-256-GCM), Scrypt key derivation, and dual backends (Local & Amazon S3).">
+  <meta name="description" content="CloudVault encrypts files in chunks with AES-256-GCM and stores them on local disk or Amazon S3. Explore the architecture and setup guide.">
   <meta name="robots" content="index, follow">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -25,7 +25,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-name">CloudVault</span>
-          <span class="brand-tag">Academic Mini-Project</span>
+          <span class="brand-tag">Documentation</span>
         </div>
       </a>
 
@@ -68,7 +68,7 @@
       <div class="hero-content">
         <div class="hero-pill">
           <span class="hero-pill-dot" aria-hidden="true"></span>
-          <span>College Mini-Project &bull; Applied Cryptography</span>
+          <span>File Storage &bull; Applied Cryptography</span>
         </div>
 
         <h1 class="hero-title">
@@ -77,7 +77,7 @@
         </h1>
 
         <p class="hero-description">
-          CloudVault is a high-assurance, educational cloud storage system demonstrating authenticated chunked encryption (AES-256-GCM), password-derived keys (Scrypt), and dual modular backends for Local Disk and Amazon S3.
+          CloudVault encrypts each file in chunks before saving it to local disk or Amazon S3. The Flask server derives a key from your passphrase using Scrypt and authenticates each chunk with AES-256-GCM.
         </p>
 
         <div class="hero-badges">
@@ -157,8 +157,8 @@
       </div>
     </section>
 
-    <!-- Academic Disclaimer Notice -->
-    <aside class="notice-box" role="region" aria-label="Educational Prototype Notice">
+    <!-- Deployment scope -->
+    <aside class="notice-box" role="region" aria-label="Deployment scope">
       <div class="notice-icon">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"></circle>
@@ -167,24 +167,24 @@
         </svg>
       </div>
       <div class="notice-content">
-        <h4>Educational Prototype Notice</h4>
+        <h4>Deployment scope</h4>
         <p>
-          CloudVault is developed as a computer science college mini-project to demonstrate real-world applied cryptography and modular storage architectures. It is an educational evaluation prototype and <strong>not a production multi-user cloud service</strong>. The Python Flask application runs independently as an API service, while this static documentation website is decoupled and hosted via Amazon S3 and Amazon CloudFront.
+          Run CloudVault on a trusted machine. The Flask server handles plaintext and passwords, and the app has <strong>no multi-user authentication</strong>. This static site serves documentation only.
         </p>
       </div>
     </aside>
 
-    <!-- Project Overview & Academic Goals -->
+    <!-- Project overview -->
     <section id="overview" class="section">
       <div class="section-header">
-        <span class="section-tag">Academic Background</span>
+        <span class="section-tag">Project Overview</span>
         <h2 class="section-title">Why CloudVault Was Built</h2>
         <p class="section-desc">
-          Most introductory cloud storage projects store files as unencrypted objects or rely solely on transparent server-side encryption managed by the cloud provider. CloudVault was engineered to solve the problem of client-controlled, authenticated envelope encryption with zero-plaintext storage policies.
+          CloudVault uses the same encryption and verification process for local files and S3 objects. You can switch storage backends without changing how the application protects file contents.
         </p>
       </div>
 
-      <div class="academic-grid">
+      <div class="overview-grid">
         <article class="info-card">
           <div class="info-card-icon icon-blue">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -817,7 +817,7 @@
         <span class="section-tag">Threat Analysis</span>
         <h2 class="section-title">Security Model &amp; Realistic Limitations</h2>
         <p class="section-desc">
-          Rigorous systems engineering requires acknowledging design trade-offs and explicit trust assumptions. CloudVault clearly defines what it defends against and where educational boundaries exist.
+          CloudVault protects stored file contents. The browser and Flask server must both be trusted while files are uploaded or downloaded.
         </p>
       </div>
 
@@ -863,7 +863,7 @@
           <tr>
             <td><strong>Network Eavesdropping in Transit</strong></td>
             <td><span class="tag-limit">&excl; Boundary</span> Mandatory TLS / HTTPS</td>
-            <td>In this educational prototype, passwords travel to the Flask API over HTTP on loopback. A production deployment requires TLS termination (e.g. via CloudFront or reverse proxy).</td>
+            <td>By default, passwords travel to the Flask API over HTTP on loopback. A production deployment requires TLS termination (e.g. via CloudFront or reverse proxy).</td>
           </tr>
           <tr>
             <td><strong>Server-Side vs. Browser Encryption</strong></td>
@@ -1222,10 +1222,10 @@ python app.py</code></pre>
       <div class="footer-brand">
         <h4>CloudVault</h4>
         <p>
-          An educational computer science mini-project demonstrating authenticated encryption (AES-256-GCM), Scrypt key derivation, and dual storage backends (Local &amp; Amazon S3).
+          Encrypted file storage for local disk and Amazon S3.
         </p>
         <p style="font-size: 0.78rem; color: var(--text-dim); margin-top: 0.85rem;">
-          Note: Not a commercial SaaS or multi-user production service. Created for academic review.
+          Built by <a href="https://github.com/Vibee-X">Vibee-X</a>.
         </p>
       </div>
 
@@ -1251,7 +1251,7 @@ python app.py</code></pre>
     </div>
 
     <div class="footer-bottom">
-      <span>CloudVault &bull; College Mini-Project</span>
+      <span>CloudVault &bull; Project Documentation</span>
       <span>Pure HTML5 &bull; CSS3 &bull; Vanilla JavaScript</span>
     </div>
   </footer>

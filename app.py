@@ -75,7 +75,7 @@ app = Flask(__name__)
 app.request_class = ZeroSpoolRequest
 
 # Application Configuration
-app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "cloudvault-demo-secret-key-development")
+app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", os.urandom(32))
 # 50 MiB upload limit (50 * 1024 * 1024 = 52,428,800 bytes)
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_CONTENT_LENGTH", 52428800))
 
@@ -208,7 +208,7 @@ def list_files():
 @app.route("/api/files/<file_id>", methods=["GET"])
 def get_file_manifest(file_id: str):
     """
-    Retrieves the complete metadata manifest for inspection and educational demo.
+    Retrieves the complete metadata manifest for inspection.
     Requires a valid management token via X-Management-Token header.
     """
     try:

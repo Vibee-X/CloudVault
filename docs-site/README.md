@@ -42,7 +42,7 @@ To stop the server, press `Ctrl + C` in PowerShell.
 2. **Zero Credentials or Secrets**: Contains no AWS account IDs, access keys, secret keys, bucket names, or private tokens.
 3. **Relative Asset Links**: All links and resources use relative paths (`./styles.css`, `./script.js`, `./favicon.svg`), making it directly deployable to any web root or S3 origin path.
 4. **Offline & Self-Contained**: Uses system font stacks and inline SVG diagrams; no external CDN calls or trackers that could fail offline.
-5. **Educational Prototype Scope**: Prominently highlights that CloudVault is an academic demonstration and not a multi-user commercial SaaS.
+5. **Deployment scope** explains why the Flask app should run in a trusted environment.
 
 ---
 

@@ -84,7 +84,7 @@ def test_wrong_password_fails_decryption():
     salt = generate_salt()
     correct_key = derive_key("CorrectPassword123", salt)
     wrong_key = derive_key("WrongPassword123", salt)
-    plaintext = b"Sensitive college project data"
+    plaintext = b"Sensitive test data"
 
     nonce, packaged = encrypt_chunk(plaintext, correct_key)
 
